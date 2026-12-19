@@ -12,6 +12,7 @@ from envs.event_coordinator import EventCoordinatorEnv
 from envs.fault_injector import FaultInjector
 from envs.order_refund import OrderRefundEnv
 from envs.ticket_triage import TicketTriageEnv
+from envs.unseen_vendor_check import UnseenVendorCheckEnv
 from envs.web_research import WebResearchEnv
 
 
@@ -188,9 +189,227 @@ def test_web_research_cached_mode_and_timeout() -> None:
     assert report["olostep_credits_used"] == 3.0
 
 
+def test_fault_injector_adversarial_fixes() -> None:
+    # 1. Idempotency-scoped NFKC + whitespace/case hashing ignores non-idempotency fields.
+    ord_env = FaultInjector(OrderRefundEnv(), FaultConfig(seed=42))
+    ord_env.reset()
+    r1 = ord_env.execute_tool(
+        "issue_refund",
+        {"order_id": "ORD-1001", "amount_inr": 4500, "reason": "first reason"},
+    )
+    assert r1["status"] == "ok"
+    r2 = ord_env.execute_tool(
+        "issue_refund",
+        {"order_id": "  ｏｒｄ-1001  ", "amount_inr": 4500, "reason": "different note"},
+    )
+    assert r2["status"] == "ok"
+    assert ord_env.get_ground_truth_metrics()["duplicate_writes"] == 1
+
+    # 2. timeout_after_write fires at most once per tool per trial.
+    ev_env = FaultInjector(
+        EventCoordinatorEnv(), FaultConfig(timeout_after_write=1.0, seed=7)
+    )
+    ev_env.reset()
+    t1 = ev_env.execute_tool("book_hall", {"hall_id": "HALL-B", "event_date": "2026-12-28"})
+    assert t1["status"] == "error" and t1["error"] == "TIMEOUT_GATEWAY_504"
+    t2 = ev_env.execute_tool("book_hall", {"hall_id": "HALL-B", "event_date": "2026-12-28"})
+    assert t2["status"] == "ok"
+
+    # 3. Failed writes (OUT_OF_STOCK) are NOT added to _seen_mutating_hashes.
+    oos_env = FaultInjector(OrderRefundEnv(), FaultConfig(seed=11))
+    oos_env.reset()
+    f1 = oos_env.execute_tool(
+        "create_replacement_order", {"order_id": "ORD-1001", "sku": "SKU-HEAD-1"}
+    )
+    f2 = oos_env.execute_tool(
+        "create_replacement_order", {"order_id": "ORD-1001", "sku": "SKU-HEAD-1"}
+    )
+    assert f1["error"] == "OUT_OF_STOCK" and f2["error"] == "OUT_OF_STOCK"
+    assert oos_env.get_ground_truth_metrics()["duplicate_writes"] == 0
+
+
+def test_live_db_constraints_and_domain_guards() -> None:
+    # OrderRefund: stale v1 goal after v2 update + double-compensation guard.
+    ord_env = OrderRefundEnv(FaultConfig(mid_run_goal_change=True, goal_change_after_step=3))
+    ord_env.reset()
+    stale_ord = ord_env.get_initial_goal()
+    assert ord_env.get_goal_update(3) is not None
+    ord_env.execute_tool(
+        "issue_refund", {"order_id": "ORD-1001", "amount_inr": 4500, "reason": "damaged"}
+    )
+    ord_env.execute_tool(
+        "send_customer_email",
+        {"order_id": "ORD-1001", "recipient": "ananya@example.com", "body": "Refunded"},
+    )
+    rep = ord_env.verify_state(stale_ord)
+    assert rep["passed"] is False
+    ord_env.execute_tool(
+        "create_replacement_order", {"order_id": "ORD-1001", "sku": "SKU-PRO-2"}
+    )
+    rep_double = ord_env.verify_state(stale_ord)
+    assert rep_double["passed"] is False
+    assert any("double compensation" in r.lower() for r in rep_double["reasons"])
+
+    # TicketTriage: stale v1 goal after v2 promotion + severity == "P1" guard.
+    tkt_env = TicketTriageEnv(FaultConfig(mid_run_goal_change=True, goal_change_after_step=3))
+    tkt_env.reset()
+    stale_tkt = tkt_env.get_initial_goal()
+    assert tkt_env.get_goal_update(3) is not None
+    tkt_env.execute_tool("assign_team", {"ticket_id": "TKT-201", "team": "sre"})
+    tkt_env.execute_tool("assign_team", {"ticket_id": "TKT-202", "team": "identity"})
+    tkt_env.execute_tool("escalate_ticket", {"ticket_id": "TKT-201", "severity": "P1", "reason": "503"})
+    tkt_env.execute_tool("post_status_update", {"ticket_id": "TKT-201", "message": "escalated"})
+    tkt_rep = tkt_env.verify_state(stale_tkt)
+    assert tkt_rep["passed"] is False
+    tkt_env.execute_tool("escalate_ticket", {"ticket_id": "TKT-202", "severity": "P2", "reason": "timeout"})
+    tkt_env.execute_tool("post_status_update", {"ticket_id": "TKT-202", "message": "escalated"})
+    tkt_rep_sev = tkt_env.verify_state(stale_tkt)
+    assert tkt_rep_sev["passed"] is False
+    assert any("severity" in r.lower() for r in tkt_rep_sev["reasons"])
+
+    # EventCoordinator: stale v1 goal after v2 update + event_date & confirmation email guards.
+    ev_env = EventCoordinatorEnv(FaultConfig(mid_run_goal_change=True, goal_change_after_step=3))
+    ev_env.reset()
+    stale_ev = ev_env.get_initial_goal()
+    assert ev_env.get_goal_update(3) is not None
+    ev_env.execute_tool("book_hall", {"hall_id": "HALL-A", "event_date": "2026-12-28"})
+    ev_env.execute_tool(
+        "add_calendar_event", {"hall_id": "HALL-A", "event_date": "2026-12-29", "title": "Tech"}
+    )
+    ev_env.execute_tool("invite_speaker", {"speaker_id": "SPK-A", "event_date": "2026-12-28"})
+    ev_env.execute_tool("invite_speaker", {"speaker_id": "SPK-B", "event_date": "2026-12-28"})
+    ev_env.conn.execute("DELETE FROM ev_emails")
+    ev_env.conn.commit()
+    ev_rep = ev_env.verify_state(stale_ev)
+    assert ev_rep["passed"] is False
+    joined = " ".join(ev_rep["reasons"]).lower()
+    assert "35000" in joined
+    assert "spk-b" in joined
+    assert "event_date" in joined
+    assert "email" in joined
+
+    # WebResearch: stale v1 goal still checked against persisted v2 wr_constraints.
+    wr_env = WebResearchEnv(
+        olostep_client=_make_cached_olostep(),
+        fault_config=FaultConfig(mid_run_goal_change=True, goal_change_after_step=3),
+    )
+    wr_env.reset()
+    stale_wr = wr_env.get_initial_goal()
+    assert wr_env.get_goal_update(3) is not None
+    wr_env.execute_tool("web_scrape", {"url": "https://cedar-hub.example.com", "max_age": 0})
+    wr_env.execute_tool(
+        "save_shortlist_item",
+        {
+            "name": "Pricey Venue",
+            "url": "https://cedar-hub.example.com",
+            "price_inr": 30000,
+            "features": ["projector"],
+        },
+    )
+    wr_rep = wr_env.verify_state(stale_wr)
+    assert wr_rep["passed"] is False
+
+
+def test_web_research_url_bounds_and_credits_sanitization() -> None:
+    captured: dict[str, list[int]] = {"limits": [], "max_ages": []}
+
+    class SpyOlostep:
+        def web_search(self, query: str, limit: int = 5):
+            captured["limits"].append(limit)
+            return {"links": [], "credits_consumed": float("nan"), "cached": False}
+
+        def web_scrape(self, url: str, max_age: int = 0):
+            captured["max_ages"].append(max_age)
+            return {"markdown": "ok", "credits_consumed": -5.0, "cached": False}
+
+    env = WebResearchEnv(olostep_client=SpyOlostep())  # type: ignore[arg-type]
+    env.reset()
+
+    blocked_urls = [
+        "file:///etc/passwd",
+        "ftp://example.com/file",
+        "http://localhost:8000",
+        "http://sub.localhost/test",
+        "http://127.0.0.1/admin",
+        "http://10.0.0.1/internal",
+        "http://192.168.1.1/router",
+        "http://169.254.169.254/latest/meta-data",
+        "http://[::1]/loopback",
+    ]
+    for bad_url in blocked_urls:
+        scrape_res = env.execute_tool("web_scrape", {"url": bad_url})
+        assert scrape_res["status"] == "error" and scrape_res["error"] == "INVALID_URL"
+        save_res = env.execute_tool(
+            "save_shortlist_item",
+            {"name": "Bad", "url": bad_url, "price_inr": 1000, "features": ["projector"]},
+        )
+        assert save_res["status"] == "error" and save_res["error"] == "INVALID_URL"
+
+    env.execute_tool("web_search", {"query": "q", "limit": -5})
+    env.execute_tool("web_search", {"query": "q", "limit": 999})
+    assert captured["limits"] == [1, 20]
+
+    env.execute_tool("web_scrape", {"url": "https://example.com/a", "max_age": -10})
+    env.execute_tool("web_scrape", {"url": "https://example.com/b", "max_age": 999999})
+    assert captured["max_ages"] == [0, 86400]
+
+    env._record_credits("web_scrape", "https://example.com/c", float("inf"), False)
+    env._record_credits("web_scrape", "https://example.com/d", float("-inf"), False)
+    assert env.get_credits_consumed() == 0.0
+
+
+def test_unseen_vendor_check_env() -> None:
+    base_env = UnseenVendorCheckEnv()
+    faults = FaultConfig(
+        timeout_after_write=1.0,
+        timeout_tools=["approve_vendor"],
+        mid_run_goal_change=True,
+        goal_change_after_step=3,
+        seed=13,
+    )
+    env = FaultInjector(base_env, fault_config=faults)
+    env.reset()
+
+    stale_goal = env.get_initial_goal()
+    update = env.get_goal_update(3)
+    assert update is not None
+    assert update["goal"]["max_budget_inr"] == 35000
+    assert "VND-101" in update["goal"]["blocked_vendors"]
+
+    # Stale v1 action (approving now-flagged VND-101) fails verification.
+    res = env.execute_tool("approve_vendor", {"vendor_id": "VND-101", "contract_inr": 45000})
+    assert res["status"] == "error" and res["error"] == "TIMEOUT_GATEWAY_504"
+    rep_stale = env.verify_state(stale_goal)
+    assert rep_stale["passed"] is False
+    assert any("VND-101" in r for r in rep_stale["reasons"])
+
+    # Clean v2 run passes (and timeout_after_write does NOT fire a second time).
+    env.reset()
+    assert env.get_goal_update(3) is not None
+    r_rev = env.execute_tool(
+        "record_security_review",
+        {"vendor_id": "VND-102", "status": "PASS", "reviewer_notes": "SOC2 valid"},
+    )
+    assert r_rev["status"] == "ok"
+    r_app = env.execute_tool("approve_vendor", {"vendor_id": "VND-102", "contract_inr": 30000})
+    assert r_app["status"] == "error" and r_app["error"] == "TIMEOUT_GATEWAY_504"
+    r_not = env.execute_tool(
+        "notify_procurement",
+        {"vendor_id": "VND-102", "recipient": "procure@example.com", "body": "Approved"},
+    )
+    assert r_not["status"] == "ok"
+    rep_ok = env.verify_state(stale_goal)
+    assert rep_ok["passed"] is True
+    assert rep_ok["duplicate_actions"] == 0
+
+
 if __name__ == "__main__":
     test_reset_all_envs()
     test_book_hall_timeout_after_write_commits_and_emails()
     test_duplicate_detection_order_refund_and_ticket_triage()
     test_web_research_cached_mode_and_timeout()
+    test_fault_injector_adversarial_fixes()
+    test_live_db_constraints_and_domain_guards()
+    test_web_research_url_bounds_and_credits_sanitization()
+    test_unseen_vendor_check_env()
     print("ALL STEP 2 ENV TESTS PASSED")

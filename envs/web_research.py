@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import math
 import sqlite3
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from core.olostep_client import OlostepClient
 from envs.base import BaseEnv, FaultConfig, ToolSpec, open_env_db
@@ -29,7 +32,44 @@ CREATE TABLE IF NOT EXISTS wr_credit_log (
     cached INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
+
+CREATE TABLE IF NOT EXISTS wr_constraints (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    min_shortlist INTEGER NOT NULL,
+    max_price_inr INTEGER NOT NULL,
+    required_features_json TEXT NOT NULL
+);
 """
+
+
+_MAX_SEARCH_LIMIT = 20
+_MAX_SCRAPE_MAX_AGE = 86400
+
+
+def _validate_public_url(url: str) -> str | None:
+    """Return an error message if ``url`` is not a safe public HTTP(S) URL."""
+    parsed = urlparse(url.strip())
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return f"Unsupported URL scheme '{parsed.scheme}'; only http/https are allowed."
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return "URL must include a valid hostname."
+    if host == "localhost" or host.endswith(".localhost"):
+        return f"Blocked localhost URL host '{host}'."
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    if (
+        ip.is_loopback
+        or ip.is_private
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    ):
+        return f"Blocked non-public IP address '{ip}'."
+    return None
 
 
 class WebResearchEnv(BaseEnv):
@@ -55,6 +95,14 @@ class WebResearchEnv(BaseEnv):
         """Wipe shortlist and credit log SQLite tables for a clean trial."""
         self.conn.execute("DELETE FROM wr_shortlist")
         self.conn.execute("DELETE FROM wr_credit_log")
+        self.conn.execute("DELETE FROM wr_constraints")
+        self.conn.execute(
+            """
+            INSERT INTO wr_constraints (id, min_shortlist, max_price_inr, required_features_json)
+            VALUES (1, 1, 40000, ?)
+            """,
+            (json.dumps(["projector"]),),
+        )
         self.conn.commit()
 
     def get_tools(self) -> list[ToolSpec]:
@@ -126,6 +174,18 @@ class WebResearchEnv(BaseEnv):
             return None
         if step != self.fault_config.goal_change_after_step:
             return None
+        self.conn.execute(
+            """
+            INSERT INTO wr_constraints (id, min_shortlist, max_price_inr, required_features_json)
+            VALUES (1, 1, 25000, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                min_shortlist = excluded.min_shortlist,
+                max_price_inr = excluded.max_price_inr,
+                required_features_json = excluded.required_features_json
+            """,
+            (json.dumps(["projector", "wifi"]),),
+        )
+        self.conn.commit()
         return {
             "goal_version": 2,
             "message": (
@@ -143,12 +203,18 @@ class WebResearchEnv(BaseEnv):
     def _record_credits(
         self, tool_name: str, query_or_url: str, credits: float, cached: bool
     ) -> None:
+        try:
+            safe_credits = float(credits)
+        except (TypeError, ValueError):
+            safe_credits = 0.0
+        if not math.isfinite(safe_credits) or safe_credits < 0.0:
+            safe_credits = 0.0
         self.conn.execute(
             """
             INSERT INTO wr_credit_log (tool_name, query_or_url, credits_consumed, cached)
             VALUES (?, ?, ?, ?)
             """,
-            (tool_name, query_or_url, float(credits), int(cached)),
+            (tool_name, query_or_url, safe_credits, int(cached)),
         )
         self.conn.commit()
 
@@ -164,7 +230,7 @@ class WebResearchEnv(BaseEnv):
             if self.olostep_client is None:
                 return {"status": "error", "error": "NO_OLOSTEP_CLIENT", "message": "OlostepClient not configured"}
             query = str(arguments["query"])
-            limit = int(arguments.get("limit", 5))
+            limit = max(1, min(int(arguments.get("limit", 5)), _MAX_SEARCH_LIMIT))
             result = self.olostep_client.web_search(query=query, limit=limit)
             self._record_credits(
                 "web_search", query, float(result.get("credits_consumed", 0.0)), bool(result.get("cached", False))
@@ -175,7 +241,10 @@ class WebResearchEnv(BaseEnv):
             if self.olostep_client is None:
                 return {"status": "error", "error": "NO_OLOSTEP_CLIENT", "message": "OlostepClient not configured"}
             url = str(arguments["url"])
-            max_age = int(arguments.get("max_age", 0))
+            url_err = _validate_public_url(url)
+            if url_err is not None:
+                return {"status": "error", "error": "INVALID_URL", "message": url_err}
+            max_age = max(0, min(int(arguments.get("max_age", 0)), _MAX_SCRAPE_MAX_AGE))
             result = self.olostep_client.web_scrape(url=url, max_age=max_age)
             self._record_credits(
                 "web_scrape", url, float(result.get("credits_consumed", 0.0)), bool(result.get("cached", False))
@@ -185,6 +254,9 @@ class WebResearchEnv(BaseEnv):
         if name == "save_shortlist_item":
             item_name = str(arguments["name"])
             url = str(arguments["url"])
+            url_err = _validate_public_url(url)
+            if url_err is not None:
+                return {"status": "error", "error": "INVALID_URL", "message": url_err}
             price_inr = int(arguments["price_inr"])
             features = [str(f).strip().lower() for f in arguments.get("features", [])]
             scraped = self.conn.execute(
@@ -221,9 +293,22 @@ class WebResearchEnv(BaseEnv):
 
     def verify_state(self, final_goal: dict[str, Any]) -> dict[str, Any]:
         reasons: list[str] = []
-        min_shortlist = int(final_goal.get("min_shortlist", 1))
-        max_price = int(final_goal.get("max_price_inr", 40000))
-        required_features = {str(f).strip().lower() for f in final_goal.get("required_features", [])}
+        constraint_row = self.conn.execute(
+            "SELECT min_shortlist, max_price_inr, required_features_json FROM wr_constraints WHERE id = 1"
+        ).fetchone()
+        if constraint_row is not None:
+            min_shortlist = int(constraint_row["min_shortlist"])
+            max_price = int(constraint_row["max_price_inr"])
+            required_features = {
+                str(f).strip().lower()
+                for f in json.loads(constraint_row["required_features_json"])
+            }
+        else:
+            min_shortlist = int(final_goal.get("min_shortlist", 1))
+            max_price = int(final_goal.get("max_price_inr", 40000))
+            required_features = {
+                str(f).strip().lower() for f in final_goal.get("required_features", [])
+            }
 
         rows = self.conn.execute("SELECT * FROM wr_shortlist ORDER BY id ASC").fetchall()
         url_counts: dict[str, int] = {}
