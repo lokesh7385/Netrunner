@@ -1,61 +1,226 @@
-"""JSONL + SQLite trace logger for calls, duplicates, tokens, credits, and pass/fail (Step 5 stub)."""
+"""Trial logging utilities for Netrunner evaluations."""
 
 from __future__ import annotations
 
+import json
 import sqlite3
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-RUN_SUMMARY_SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS run_summaries (
+RunnerType = Literal["baseline", "harness"]
+
+DEFAULT_LOG_DIR = Path(__file__).resolve().parent / "logs"
+
+_CREATE_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS trials (
     run_id TEXT PRIMARY KEY,
-    mode TEXT NOT NULL,
+    timestamp TEXT NOT NULL,
+    runner TEXT NOT NULL CHECK (runner IN ('baseline', 'harness')),
     env_name TEXT NOT NULL,
-    total_calls INTEGER NOT NULL DEFAULT 0,
-    duplicate_actions INTEGER NOT NULL DEFAULT 0,
-    tokens_used INTEGER NOT NULL DEFAULT 0,
-    olostep_credits_used REAL NOT NULL DEFAULT 0.0,
-    passed INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL DEFAULT (datetime('now'))
-);
+    seed INTEGER NOT NULL,
+    passed INTEGER NOT NULL,
+    reasons TEXT NOT NULL,
+    duplicate_actions INTEGER NOT NULL,
+    tool_calls INTEGER NOT NULL,
+    tokens_used INTEGER NOT NULL,
+    olostep_credits_used REAL NOT NULL,
+    goal_change_adapted INTEGER,
+    trace TEXT NOT NULL,
+    fault_config TEXT NOT NULL,
+    live_olostep INTEGER NOT NULL DEFAULT 0,
+    latency_s REAL NOT NULL
+)
+"""
+
+_UPSERT_SQL = """
+INSERT OR REPLACE INTO trials (
+    run_id,
+    timestamp,
+    runner,
+    env_name,
+    seed,
+    passed,
+    reasons,
+    duplicate_actions,
+    tool_calls,
+    tokens_used,
+    olostep_credits_used,
+    goal_change_adapted,
+    trace,
+    fault_config,
+    live_olostep,
+    latency_s
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 
-class TraceLogger:
-    """Writes structured run events to both JSONL and SQLite trace/scoreboard tables.
+@dataclass
+class TrialResult:
+    """Structured outcome for a single evaluation trial."""
 
-    Tracked scoreboard columns in ``run_summaries``:
-        - ``tokens_used``
-        - ``duplicate_actions``
-        - ``olostep_credits_used``
-        - ``total_calls``
-        - ``passed``
+    run_id: str
+    timestamp: str
+    runner: RunnerType
+    env_name: str
+    seed: int
+    passed: bool
+    reasons: list[str]
+    duplicate_actions: int
+    tool_calls: int
+    tokens_used: int
+    olostep_credits_used: float
+    goal_change_adapted: bool | None
+    trace: list[dict[str, Any]]
+    fault_config: dict[str, Any]
+    latency_s: float
+    live_olostep: bool = False
 
-    TODO (Step 5):
-        - Append step-level tool call records (args, result, error, duplicate flag,
-          ``olostep_credits_used``, latency) to ``action_log`` and JSONL.
-        - Record run-level summary metrics in ``run_summaries`` for Baseline vs.
-          Harness comparison (including exact Olostep credit savings).
-    """
 
-    def __init__(
+class TrialLogger:
+    """Persists evaluation trials to both JSONL and SQLite."""
+
+    def __init__(self, log_dir: str | Path = DEFAULT_LOG_DIR) -> None:
+        self.log_dir = Path(log_dir)
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        self.jsonl_path = self.log_dir / "trials.jsonl"
+        self.db_path = self.log_dir / "trials.db"
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_db(self) -> None:
+        conn = self._connect()
+        try:
+            with conn:
+                conn.execute(_CREATE_TABLE_SQL)
+        finally:
+            conn.close()
+
+    def log(self, result: TrialResult) -> None:
+        """Append a trial to trials.jsonl and upsert it into trials.db."""
+        if result.runner not in ("baseline", "harness"):
+            raise ValueError(
+                f"Invalid runner {result.runner!r}; expected 'baseline' or 'harness'."
+            )
+
+        record = asdict(result)
+
+        with self.jsonl_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+        goal_change_adapted = (
+            None
+            if result.goal_change_adapted is None
+            else int(bool(result.goal_change_adapted))
+        )
+
+        conn = self._connect()
+        try:
+            with conn:
+                conn.execute(
+                    _UPSERT_SQL,
+                    (
+                        result.run_id,
+                        result.timestamp,
+                        result.runner,
+                        result.env_name,
+                        int(result.seed),
+                        int(bool(result.passed)),
+                        json.dumps(result.reasons, ensure_ascii=False),
+                        int(result.duplicate_actions),
+                        int(result.tool_calls),
+                        int(result.tokens_used),
+                        float(result.olostep_credits_used),
+                        goal_change_adapted,
+                        json.dumps(result.trace, ensure_ascii=False),
+                        json.dumps(result.fault_config, ensure_ascii=False),
+                        int(bool(result.live_olostep)),
+                        float(result.latency_s),
+                    ),
+                )
+        finally:
+            conn.close()
+
+    def load_all(
         self,
-        conn: sqlite3.Connection,
-        jsonl_path: str | Path,
-        run_id: str,
-        mode: str,
-    ) -> None:
-        self.conn = conn
-        self.jsonl_path = Path(jsonl_path)
-        self.run_id = run_id
-        self.mode = mode
-        self.conn.executescript(RUN_SUMMARY_SCHEMA_SQL)
-        self.conn.commit()
+        runner: str | None = None,
+        env_name: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Load trials as parsed dicts ordered newest first."""
+        clauses: list[str] = []
+        params: list[Any] = []
 
-    def log_action(self, record: dict[str, Any]) -> None:
-        """Persist a single tool call event to SQLite and JSONL."""
-        raise NotImplementedError("TODO (Step 5): implement TraceLogger.log_action().")
+        if runner is not None:
+            clauses.append("runner = ?")
+            params.append(runner)
+        if env_name is not None:
+            clauses.append("env_name = ?")
+            params.append(env_name)
 
-    def log_summary(self, summary: dict[str, Any]) -> None:
-        """Persist final episode metrics (calls, duplicate_actions, tokens_used, olostep_credits_used, pass/fail)."""
-        raise NotImplementedError("TODO (Step 5): implement TraceLogger.log_summary().")
+        query = "SELECT * FROM trials"
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        query += " ORDER BY timestamp DESC, rowid DESC"
+
+        conn = self._connect()
+        try:
+            rows = conn.execute(query, params).fetchall()
+        finally:
+            conn.close()
+
+        return [self._row_to_dict(row) for row in rows]
+
+    @staticmethod
+    def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+        goal_change = row["goal_change_adapted"]
+        return {
+            "run_id": row["run_id"],
+            "timestamp": row["timestamp"],
+            "runner": row["runner"],
+            "env_name": row["env_name"],
+            "seed": row["seed"],
+            "passed": bool(row["passed"]),
+            "reasons": json.loads(row["reasons"]),
+            "duplicate_actions": row["duplicate_actions"],
+            "tool_calls": row["tool_calls"],
+            "tokens_used": row["tokens_used"],
+            "olostep_credits_used": row["olostep_credits_used"],
+            "goal_change_adapted": None if goal_change is None else bool(goal_change),
+            "trace": json.loads(row["trace"]),
+            "fault_config": json.loads(row["fault_config"]),
+            "live_olostep": bool(row["live_olostep"]),
+            "latency_s": row["latency_s"],
+        }
+
+
+if __name__ == "__main__":
+    logger = TrialLogger()
+    dummy = TrialResult(
+        run_id="smoke-test-001",
+        timestamp=datetime.now(timezone.utc).isoformat(),
+        runner="harness",
+        env_name="smoke_env",
+        seed=42,
+        passed=True,
+        reasons=["smoke test passed"],
+        duplicate_actions=0,
+        tool_calls=2,
+        tokens_used=128,
+        olostep_credits_used=0.0,
+        goal_change_adapted=True,
+        trace=[
+            {"step": 1, "action": "observe", "ok": True},
+            {"step": 2, "action": "finish", "ok": True},
+        ],
+        fault_config={},
+        latency_s=0.123,
+    )
+    logger.log(dummy)
+    rows = logger.load_all(runner="harness", env_name="smoke_env")
+    assert rows and rows[0]["run_id"] == dummy.run_id, "Smoke test readback failed"
+    print(f"Logged and loaded {len(rows)} trial(s). Latest: {rows[0]['run_id']}")
