@@ -161,14 +161,15 @@ class OlostepClient:
 
     def web_scrape(self, url: str, max_age: int = 0) -> dict[str, Any]:
         """Scrape a URL as clean markdown via Olostep and return ``credits_consumed``."""
-        params = {"url": url, "max_age": int(max_age)}
+        del max_age  # Olostep SDK scrapes.create() does not accept max_age; ignore in cache key.
+        params = {"url": url}
         cache_key = _make_cache_key("web_scrape", params)
 
         if not self.live_olostep:
             cached = self._read_cache(cache_key)
             if cached is None:
                 raise KeyError(
-                    f"No cached Olostep web_scrape response for url={url!r}, max_age={max_age}. "
+                    f"No cached Olostep web_scrape response for url={url!r}. "
                     "Run once with live_olostep=True to populate the cache."
                 )
             return cached

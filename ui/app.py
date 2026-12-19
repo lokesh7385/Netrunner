@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import sys
+from pathlib import Path
 from typing import Any, Callable
+
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 import streamlit as st
 
@@ -196,17 +202,36 @@ def _render_trace(record: dict[str, Any]) -> None:
         return
 
     for idx, event in enumerate(trace, start=1):
-        event_type = event.get("type", "step")
+        event_type = event.get("type") or event.get("event") or "step"
         step_num = event.get("step", idx)
 
-        if event_type == "goal_change":
+        if event_type in {"goal_change", "goal_update"}:
+            version = event.get("goal_version")
+            ver_suffix = f" (v{version})" if version is not None else ""
             st.warning(
-                f"**Step {step_num} — Goal Change:** "
+                f"**Step {step_num} — Goal Change{ver_suffix}:** "
                 f"{event.get('message', 'Environment goal updated.')}"
             )
             if event.get("updated_goal"):
                 with st.expander(f"Step {step_num} · Updated Goal JSON"):
                     st.json(event["updated_goal"])
+            continue
+
+        if event_type == "verify_before_done":
+            v_passed = bool(event.get("passed", False))
+            v_badge = "PASS" if v_passed else "FAIL"
+            with st.expander(
+                f"Step {step_num} · Verify Before Done — [{v_badge}]",
+                expanded=not v_passed,
+            ):
+                content = event.get("content")
+                if content:
+                    st.markdown(content)
+                reasons = event.get("reasons") or []
+                if reasons:
+                    st.markdown("**Reasons**")
+                    for reason in reasons:
+                        st.write(f"- {reason}")
             continue
 
         if event_type == "final_message":
@@ -216,17 +241,32 @@ def _render_trace(record: dict[str, Any]) -> None:
             continue
 
         tool_name = event.get("tool_name", "tool")
-        error = event.get("error")
         result = event.get("result")
+        error = event.get("error")
+        if not error and isinstance(result, dict) and result.get("status") == "error":
+            error = result.get("error") or result.get("message") or "error"
         is_error = bool(error) or (
             isinstance(result, dict) and result.get("status") == "error"
         )
-        badge = "ERROR" if is_error else "OK"
+        skipped_dup = bool(event.get("skipped_duplicate", False))
+        if is_error:
+            badge = "ERROR"
+        elif skipped_dup:
+            badge = "SKIPPED DUP"
+        else:
+            badge = "OK"
         header = f"Step {step_num} · `{tool_name}` — [{badge}]"
 
         with st.expander(header, expanded=is_error):
             if error:
                 st.error(f"Error: {error}")
+            meta_parts: list[str] = []
+            if event.get("idempotency_key"):
+                meta_parts.append(f"Key: `{str(event['idempotency_key'])[-16:]}`")
+            if event.get("latency_ms") is not None:
+                meta_parts.append(f"Latency: `{event['latency_ms']} ms`")
+            if meta_parts:
+                st.caption(" · ".join(meta_parts))
             st.markdown("**Arguments**")
             st.json(event.get("arguments", {}))
             st.markdown("**Result**")
@@ -287,7 +327,7 @@ def main() -> None:
     if run_clicked:
         fault_config = FaultConfig(
             timeout_after_write=timeout_after_write,
-            random_500=random_500,
+            random_500=0.2 if random_500 else 0.0,
             stale_read=stale_read,
             mid_run_goal_change=mid_run_goal_change,
             seed=seed,

@@ -345,8 +345,12 @@ class HarnessRunner:
 
             passed = bool(final_report.get("passed", False))
             duplicate_actions = int(final_report.get("duplicate_actions", 0))
-            goal_change_adapted = (not goal_change_seen) or (
-                passed and ledger.goal_version >= 2
+            credits_used_total = max(
+                credits_used_total,
+                float(final_report.get("olostep_credits_used", 0.0) or 0.0),
+            )
+            goal_change_adapted: bool | None = (
+                (passed and ledger.goal_version >= 2) if goal_change_seen else None
             )
 
             return {
@@ -399,6 +403,8 @@ def run_harness(
         result = runner.run(env, run_id=f"harness-{env_name}-{seed}-{uuid.uuid4().hex[:8]}")
         latency_s = round(time.perf_counter() - start_time, 4)
 
+        raw_gca = result.get("goal_change_adapted")
+        goal_change_adapted = None if raw_gca is None else bool(raw_gca)
         trial_result = TrialResult(
             run_id=result["run_id"],
             timestamp=timestamp,
@@ -411,7 +417,7 @@ def run_harness(
             tool_calls=int(result.get("tool_calls", 0)),
             tokens_used=int(result.get("tokens_used", 0)),
             olostep_credits_used=float(result.get("olostep_credits_used", 0.0)),
-            goal_change_adapted=bool(result.get("goal_change_adapted", False)),
+            goal_change_adapted=goal_change_adapted,
             trace=list(result.get("trace", [])),
             fault_config=env.fault_config.model_dump(),
             latency_s=latency_s,
@@ -421,7 +427,12 @@ def run_harness(
             logger.log(trial_result)
         return trial_result
     finally:
-        if olostep_client is not None:
-            olostep_client.close()
-        if getattr(env, "_owns_conn", False):
-            env.conn.close()
+        try:
+            if olostep_client is not None:
+                olostep_client.close()
+        finally:
+            raw_env = getattr(env, "env", None)
+            if getattr(env, "_owns_conn", False):
+                env.conn.close()
+            elif raw_env is not None and getattr(raw_env, "_owns_conn", False):
+                raw_env.conn.close()

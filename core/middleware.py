@@ -26,11 +26,11 @@ AMBIGUOUS_ERROR_CODES = frozenset(
 
 
 def _normalize_value(value: Any) -> Any:
-    """Apply NFKC normalization, strip zero-width chars, and canonicalize types."""
+    """Apply NFKC normalization, casefolding, strip zero-width chars, and canonicalize types."""
     if isinstance(value, str):
         cleaned = unicodedata.normalize("NFKC", value)
         cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
-        return " ".join(cleaned.strip().split())
+        return " ".join(cleaned.casefold().strip().split())
     if value is None or isinstance(value, bool):
         return value
     if isinstance(value, int):
@@ -123,6 +123,89 @@ def _extract_candidate_records(read_result: Any) -> list[dict[str, Any]]:
             if isinstance(item, dict):
                 candidates.append(item)
     return candidates
+
+
+_DEFAULT_RECONCILIATION_SOURCES: dict[str, list[tuple[str, str]]] = {
+    # event_coordinator
+    "book_hall": [("get_booking_status", "bookings")],
+    "add_calendar_event": [("get_calendar", "events")],
+    # order_refund
+    "issue_refund": [("check_refund_ledger", "refunds")],
+    "create_replacement_order": [("check_refund_ledger", "replacements")],
+    # ticket_triage
+    "escalate_ticket": [("check_escalation_log", "escalations")],
+    # web_research
+    "save_shortlist_item": [("get_shortlist", "items")],
+    # unseen_vendor_check
+    "record_security_review": [("check_approval_log", "security_reviews")],
+    "approve_vendor": [("check_approval_log", "approvals")],
+}
+
+_KNOWN_MUTATING_TOOLS: frozenset[str] = frozenset(
+    {
+        "book_hall",
+        "add_calendar_event",
+        "invite_speaker",
+        "issue_refund",
+        "create_replacement_order",
+        "send_customer_email",
+        "assign_team",
+        "escalate_ticket",
+        "post_status_update",
+        "save_shortlist_item",
+        "record_security_review",
+        "approve_vendor",
+        "notify_procurement",
+    }
+)
+
+_KNOWN_READ_TOOLS: frozenset[str] = frozenset(
+    {
+        "list_halls",
+        "get_booking_status",
+        "check_email_confirmations",
+        "get_calendar",
+        "list_speakers",
+        "get_budget",
+        "get_order",
+        "check_refund_ledger",
+        "list_inventory",
+        "list_tickets",
+        "get_ticket",
+        "check_escalation_log",
+        "web_search",
+        "web_scrape",
+        "get_shortlist",
+        "list_vendors",
+        "get_vendor",
+        "check_approval_log",
+        "get_constraints",
+    }
+)
+
+
+def _extract_scoped_candidates(
+    read_tool_name: str,
+    read_result: dict[str, Any],
+    mutating_tool_name: str,
+    reconciliation_sources: dict[str, list[tuple[str, str]]],
+) -> list[dict[str, Any]]:
+    """Return candidate records scoped to explicit (read_tool, key) pairs for known tools."""
+    allowed = reconciliation_sources.get(mutating_tool_name)
+    if allowed is not None:
+        candidates: list[dict[str, Any]] = []
+        for src_tool, resp_key in allowed:
+            if src_tool != read_tool_name:
+                continue
+            value = read_result.get(resp_key)
+            if isinstance(value, list):
+                candidates.extend(item for item in value if isinstance(item, dict))
+            elif isinstance(value, dict):
+                candidates.append(value)
+        return candidates
+    if mutating_tool_name in _KNOWN_MUTATING_TOOLS or read_tool_name in _KNOWN_READ_TOOLS:
+        return []
+    return _extract_candidate_records(read_result)
 
 
 class ToolMiddleware:
@@ -250,11 +333,12 @@ class ToolMiddleware:
         self,
         read_tool_name: str,
         read_result: dict[str, Any],
+        reconciliation_sources: dict[str, list[tuple[str, str]]] | None = None,
     ) -> list[dict[str, Any]]:
         """Inspect a read-only tool result to confirm any ``UNKNOWN_OUTCOME`` writes.
 
-        Only transitions a key to ``COMMITTED`` on positive evidence so a stale or
-        empty read never falsely unlocks a duplicate write.
+        Only transitions a key to ``COMMITTED`` on positive evidence from a scoped
+        authoritative read tool so unrelated reads never falsely reconcile writes.
         """
         if not isinstance(read_result, dict) or read_result.get("status") == "error":
             return []
@@ -262,14 +346,23 @@ class ToolMiddleware:
         if not unresolved:
             return []
 
-        candidates = _extract_candidate_records(read_result)
-        if not candidates:
-            return []
-
+        sources = (
+            _DEFAULT_RECONCILIATION_SOURCES
+            if reconciliation_sources is None
+            else reconciliation_sources
+        )
         reconciled: list[dict[str, Any]] = []
         for entry in unresolved:
             key = entry["idempotency_key"]
             key_args = entry["arguments"]
+            candidates = _extract_scoped_candidates(
+                read_tool_name=read_tool_name,
+                read_result=read_result,
+                mutating_tool_name=entry["tool_name"],
+                reconciliation_sources=sources,
+            )
+            if not candidates:
+                continue
             for rec in candidates:
                 if _record_matches_key_args(rec, key_args):
                     evidence = {

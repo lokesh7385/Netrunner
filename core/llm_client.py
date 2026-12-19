@@ -167,13 +167,15 @@ class LLMClient:
                     self._disable_thinking_supported = False
                     kwargs.pop("extra_body", None)
                     continue
-                if _is_rate_limit_error(exc) and rate_limit_attempt < len(_RATE_LIMIT_BACKOFF_SECONDS):
-                    delay = _retry_after_seconds(exc)
-                    if delay is None:
-                        delay = _RATE_LIMIT_BACKOFF_SECONDS[rate_limit_attempt]
-                    rate_limit_attempt += 1
-                    time.sleep(delay)
-                    continue
+                if _is_rate_limit_error(exc):
+                    if rate_limit_attempt < len(_RATE_LIMIT_BACKOFF_SECONDS):
+                        delay = _retry_after_seconds(exc)
+                        if delay is None:
+                            delay = _RATE_LIMIT_BACKOFF_SECONDS[rate_limit_attempt]
+                        rate_limit_attempt += 1
+                        time.sleep(delay)
+                        continue
+                    raise
                 if _is_transient_llm_error(exc) and transient_attempt < len(_TRANSIENT_BACKOFF_SECONDS):
                     delay = _TRANSIENT_BACKOFF_SECONDS[transient_attempt]
                     transient_attempt += 1

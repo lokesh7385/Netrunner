@@ -119,6 +119,26 @@ class BaselineRunner:
         goal_change_triggered = False
 
         for step in range(1, self.settings.max_steps + 1):
+            # Surface mid-run goal changes at the same point as HarnessRunner (before LLM call).
+            goal_update = env.get_goal_update(step)
+            if goal_update:
+                goal_change_triggered = True
+                update_message = str(
+                    goal_update.get("message")
+                    or f"Goal updated: {json.dumps(goal_update.get('goal', {}), ensure_ascii=False)}"
+                )
+                if isinstance(goal_update.get("goal"), dict):
+                    final_goal = dict(goal_update["goal"])
+                messages.append({"role": "user", "content": update_message})
+                trace.append(
+                    {
+                        "step": step,
+                        "type": "goal_change",
+                        "message": update_message,
+                        "updated_goal": final_goal,
+                    }
+                )
+
             request_kwargs: dict[str, Any] = {
                 "model": self.settings.model,
                 "temperature": self.settings.temperature,
@@ -206,26 +226,6 @@ class BaselineRunner:
                     }
                 )
 
-            # Surface mid-run goal changes naturally as a user message only.
-            goal_update = env.get_goal_update(step)
-            if goal_update:
-                goal_change_triggered = True
-                update_message = str(
-                    goal_update.get("message")
-                    or f"Goal updated: {json.dumps(goal_update.get('goal', {}), ensure_ascii=False)}"
-                )
-                if isinstance(goal_update.get("goal"), dict):
-                    final_goal = dict(goal_update["goal"])
-                messages.append({"role": "user", "content": update_message})
-                trace.append(
-                    {
-                        "step": step,
-                        "type": "goal_change",
-                        "message": update_message,
-                        "updated_goal": final_goal,
-                    }
-                )
-
         latency_s = round(time.perf_counter() - start_time, 4)
         report = dict(env.verify_state(final_goal))
         passed = bool(report.get("passed", False))
@@ -291,16 +291,21 @@ def run_baseline(
             logger=logger,
         )
     finally:
-        if olostep_client is not None:
-            olostep_client.close()
-        if getattr(env, "_owns_conn", False):
-            env.conn.close()
+        try:
+            if olostep_client is not None:
+                olostep_client.close()
+        finally:
+            raw_env = getattr(env, "env", None)
+            if getattr(env, "_owns_conn", False):
+                env.conn.close()
+            elif raw_env is not None and getattr(raw_env, "_owns_conn", False):
+                raw_env.conn.close()
 
 
 if __name__ == "__main__":
     chaos = FaultConfig(
         timeout_after_write=True,
-        random_500=True,
+        random_500=0.2,
         stale_read=True,
         mid_run_goal_change=True,
         seed=42,
