@@ -73,3 +73,22 @@
 24. **`envs/web_research.py`**: `_record_credits` coerces `bool` (`True` -> `1.0`); `limit=True` coerces to `1`.
 25. **`envs/unseen_vendor_check.py`**: Blocks `compliance_status == 'flagged'` rather than requiring `'verified'`.
 26. **`test_envs.py`**: Line 1 docstring still says `"all 4 mock environments"` (now 5).
+
+---
+
+## 5. Partner Branch Audit — `origin/feat/harness` (`b878d4d`)
+
+**Merge Check vs `main` (`773f847`):** Zero textual conflicts (`git merge-tree` exit 0); `5/5` files compile cleanly; `3/3` `test_harness.py` tests PASS in memory against `main`'s `envs/*`.  
+**Overall Readiness & Bug-Free Score:** **70%** (`verifier.py` 88%, `ledger.py` 72%, `harness_runner.py` 72%, `test_harness.py` 68%, `middleware.py` 62%).
+
+### 5 HIGH Bugs Found in `origin/feat/harness`
+1. **`core/ledger.py` — `update_goal()` crashes on valid `None` constraint update (breaks `OrderRefundEnv`):** Rejects `"refund_amount_inr": None` when switching from refund to replacement, and mutates `goal_version`, `goal_updates_received`, and `current_goal` *before* raising `ValueError`.
+2. **`core/middleware.py` — Cross-tool false-positive reconciliation in `reconcile_from_read()`:** Matches candidate dicts from *any* read response against *any* unresolved write (e.g. `get_order("ORD-1001")` falsely marks uncommitted `issue_refund` as `COMMITTED`; `web_search` falsely marks uncommitted `save_shortlist_item` as `COMMITTED`).
+3. **`core/middleware.py` — Missing `.casefold()` (diverges from `FaultInjector`):** `"SRE"` vs `"sre"` bypasses duplicate detection in middleware (`duplicate_writes=1` in `FaultInjector`) and prevents `record_security_review("pass")` from reconciling against SQLite's `"PASS"`.
+4. **`core/harness_runner.py` — `max_tokens`/`max_steps` exit reason overwritten:** `final_report = env.verify_state(ledger.current_goal)` overwrites `budget_reason`, and can falsely flip `passed` to `True` if DB state happens to be valid when budget expires.
+5. **`core/harness_runner.py` — `retry_limit` is flagged, not enforced:** Sets `retry_budget_exhausted = True` and keeps looping until `max_steps`.
+
+### Cross-Branch `envs/*` Integration Gaps (Under Full `timeout_after_write=1.0`)
+- 3 mutating tools currently lack a read tool for reconciliation: `OrderRefundEnv.send_customer_email` (`ord_emails`), `TicketTriageEnv.post_status_update` (`tkt_status_updates`), `UnseenVendorCheckEnv.notify_procurement` (`vc_notifications`).
+- `TicketTriageEnv.assign_team` returns `team`, while `get_ticket`/`list_tickets` exposes `assigned_team` (key mismatch).
+
