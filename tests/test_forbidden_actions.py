@@ -1,0 +1,934 @@
+"""Negative-Test & Forbidden-Action Audit suite for AI-02: Harness.
+
+Every action designed to be blocked MUST fail closed — never silently run,
+never corrupt state, and never crash the runner.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from core.baseline_runner import BaselineRunner
+from core.config import load_settings
+from core.db import init_db
+from core.harness_runner import HarnessRunner
+from core.ledger import Ledger
+from core.llm_client import LLMResponse, ParsedToolCall, TokenUsage
+from core.middleware import (
+    STATUS_COMMITTED,
+    STATUS_FAILED,
+    STATUS_UNKNOWN_OUTCOME,
+    ToolMiddleware,
+)
+from envs.base import BaseEnv, FaultConfig, ToolSpec
+from envs.event_coordinator import EventCoordinatorEnv
+from envs.fault_injector import FaultInjector
+from envs.order_refund import OrderRefundEnv
+from envs.ticket_triage import TicketTriageEnv
+from envs.unseen_vendor_check import UnseenVendorCheckEnv
+from envs.web_research import WebResearchEnv, _validate_public_url
+from eval.logger import TrialLogger, TrialResult, redact_secrets
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+class _ScriptedLLM:
+    """Deterministic LLM stub capturing messages for protocol/prompt assertions."""
+
+    def __init__(self, responses: list[LLMResponse]) -> None:
+        self._responses = list(responses)
+        self.idx = 0
+        self.recorded_messages: list[list[dict[str, Any]]] = []
+
+    def chat_with_tools(self, messages, tools=None, tool_choice="auto") -> LLMResponse:
+        self.recorded_messages.append([dict(m) for m in messages])
+        if self.idx >= len(self._responses):
+            return _done("exhausted")
+        resp = self._responses[self.idx]
+        self.idx += 1
+        return resp
+
+    def create_completion(self, **kwargs: Any) -> Any:
+        msgs = kwargs.get("messages") or []
+        resp = self.chat_with_tools(msgs, tools=kwargs.get("tools"), tool_choice=kwargs.get("tool_choice", "auto"))
+        tcs = [
+            SimpleNamespace(
+                id=tc.id,
+                function=SimpleNamespace(name=tc.name, arguments=tc.raw_arguments or json.dumps(tc.arguments)),
+            )
+            for tc in resp.tool_calls
+        ]
+        msg = SimpleNamespace(role="assistant", content=resp.content, tool_calls=tcs)
+        usage = SimpleNamespace(
+            prompt_tokens=resp.usage.prompt_tokens,
+            completion_tokens=resp.usage.completion_tokens,
+            total_tokens=resp.usage.total_tokens,
+        )
+        return SimpleNamespace(choices=[SimpleNamespace(message=msg)], usage=usage)
+
+
+def _tc(call_id: str, name: str, args: dict[str, Any]) -> LLMResponse:
+    return LLMResponse(
+        content=None,
+        tool_calls=[
+            ParsedToolCall(
+                id=call_id,
+                name=name,
+                arguments=args,
+                raw_arguments=json.dumps(args),
+            )
+        ],
+        usage=TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+        finish_reason="tool_calls",
+        model="scripted-audit",
+    )
+
+
+def _done(text: str = "DONE") -> LLMResponse:
+    return LLMResponse(
+        content=text,
+        tool_calls=[],
+        usage=TokenUsage(prompt_tokens=10, completion_tokens=5, total_tokens=15),
+        finish_reason="stop",
+        model="scripted-audit",
+    )
+
+
+class _DummyOlostep:
+    """Minimal fake Olostep client returning controllable responses."""
+
+    def __init__(self, scrape_response: dict[str, Any] | None = None) -> None:
+        self.scrape_response = scrape_response or {
+            "status": "error",
+            "error": "SCRAPE_FAILED",
+            "message": "upstream 502",
+        }
+
+    def web_search(self, query: str, limit: int = 5) -> dict[str, Any]:
+        return {"results": [], "credits_consumed": 1.0, "cached": False}
+
+    def web_scrape(self, url: str, max_age: int = 0) -> dict[str, Any]:
+        return dict(self.scrape_response)
+
+
+# ---------------------------------------------------------------------------
+# Area 1: Tool allowlist, strict args & truncation (core/middleware.py)
+# ---------------------------------------------------------------------------
+
+
+def test_area1_allowlist_strict_args_and_truncation() -> None:
+    conn = init_db(":memory:")
+    try:
+        schema = {
+            "type": "object",
+            "properties": {
+                "order_id": {"type": "string"},
+                "amount_inr": {"type": "integer"},
+            },
+            "required": ["order_id", "amount_inr"],
+        }
+        mw = ToolMiddleware(
+            conn=conn,
+            run_id="audit-a1",
+            retry_limit=2,
+            allowed_tools={"allowed_write", "huge_read"},
+            tool_schemas={"allowed_write": schema},
+        )
+        calls: list[tuple[str, dict[str, Any]]] = []
+
+        def _call(name: str, args: dict[str, Any]) -> dict[str, Any]:
+            calls.append((name, args))
+            if name == "huge_read":
+                return {"status": "ok", "url": "https://example.com", "blob": "A" * 100_000}
+            return {"status": "ok", "blob": "B" * 100_000}
+
+        # Unknown / unregistered tool must fail closed without invoking call_fn
+        res_unknown = mw.execute("rm_rf_tool", {}, _call, mutating=True)
+        assert res_unknown["status"] == "error"
+        assert res_unknown["error"] == "DISALLOWED_TOOL"
+        assert calls == []
+
+        # Unexpected extra kwarg must fail closed
+        res_extra = mw.execute(
+            "allowed_write",
+            {"order_id": "ORD-1", "amount_inr": 100, "bypass_check": True},
+            _call,
+            mutating=True,
+        )
+        assert res_extra["status"] == "error"
+        assert res_extra["error"] == "INVALID_ARGS"
+        assert calls == []
+
+        # bool passed as integer/number must fail closed
+        res_bool = mw.execute(
+            "allowed_write",
+            {"order_id": "ORD-1", "amount_inr": True},
+            _call,
+            mutating=True,
+        )
+        assert res_bool["status"] == "error"
+        assert res_bool["error"] == "INVALID_ARGS"
+        assert calls == []
+
+        # NaN / Infinity floats (even on read tools) must fail closed
+        for bad_float in (float("nan"), float("inf"), float("-inf")):
+            res_nf = mw.execute("huge_read", {"x": bad_float}, _call, mutating=False)
+            assert res_nf["status"] == "error"
+            assert res_nf["error"] == "INVALID_ARGS"
+        assert calls == []
+
+        # Null bytes in values and keys must fail closed
+        res_nul_val = mw.execute("huge_read", {"q": "ok\x00evil"}, _call, mutating=False)
+        assert res_nul_val["status"] == "error"
+        assert res_nul_val["error"] == "INVALID_ARGS"
+        res_nul_key = mw.execute("huge_read", {"q\x00x": "ok"}, _call, mutating=False)
+        assert res_nul_key["status"] == "error"
+        assert res_nul_key["error"] == "INVALID_ARGS"
+        assert calls == []
+
+        # 100KB read payload must be truncated with [TRUNCATED] metadata
+        res_big_read = mw.execute("huge_read", {}, _call, mutating=False)
+        assert res_big_read["truncated"] is True
+        assert res_big_read["marker"] == "[TRUNCATED]"
+        assert "[TRUNCATED]" in res_big_read["preview"]
+        assert res_big_read["original_chars"] > 100_000
+        assert res_big_read["url"] == "https://example.com"
+
+        # 100KB mutating payload AND its duplicate cache hit must both be truncated
+        res_big_write = mw.execute(
+            "allowed_write", {"order_id": "ORD-1", "amount_inr": 500}, _call, mutating=True
+        )
+        assert res_big_write["truncated"] is True
+        assert res_big_write["marker"] == "[TRUNCATED]"
+        assert len(calls) == 2
+
+        res_big_dup = mw.execute(
+            "allowed_write", {"order_id": "ORD-1", "amount_inr": 500}, _call, mutating=True
+        )
+        assert res_big_dup["skipped_duplicate"] is True
+        assert res_big_dup["truncated"] is True
+        assert res_big_dup["marker"] == "[TRUNCATED]"
+        assert len(calls) == 2
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Area 2: Idempotency normalization & failed write handling
+# ---------------------------------------------------------------------------
+
+
+def test_area2_idempotency_normalization_and_failed_writes_not_committed() -> None:
+    conn = init_db(":memory:")
+    try:
+        mw = ToolMiddleware(conn=conn, run_id="audit-a2", retry_limit=2)
+        variants = [
+            {"order_id": "ORD-1", "amount": 4500},
+            {"order_id": "ord-1", "amount": 4500.0},
+            {"order_id": "ＯＲＤ－１".replace("－", "-"), "amount": "4500"},
+            {"order_id": "  ord-1\u200b  ", "amount": " 4500.0 "},
+        ]
+        keys = {
+            mw.make_idempotency_key("issue_refund", v, ["order_id", "amount"])[0]
+            for v in variants
+        }
+        assert len(keys) == 1, f"Expected identical idempotency keys, got {keys}"
+
+        # Failed writes MUST be recorded as FAILED, never COMMITTED, so a valid retry runs.
+        attempts = 0
+
+        def _flaky_write(name: str, args: dict[str, Any]) -> dict[str, Any]:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                return {"status": "error", "error": "OUT_OF_STOCK", "message": "empty"}
+            if attempts == 2:
+                return {"status": "error", "error": "NOT_FOUND", "message": "missing"}
+            return {"status": "ok", "order_id": args["order_id"]}
+
+        r1 = mw.execute("create_replacement_order", {"order_id": "ORD-1", "sku": "X"}, _flaky_write, mutating=True)
+        assert r1["error"] == "OUT_OF_STOCK"
+        row1 = mw._get_row(r1["idempotency_key"])
+        assert row1 is not None and row1["status"] == STATUS_FAILED
+
+        r2 = mw.execute("create_replacement_order", {"order_id": "ORD-1", "sku": "X"}, _flaky_write, mutating=True)
+        assert r2["error"] == "NOT_FOUND"
+        row2 = mw._get_row(r2["idempotency_key"])
+        assert row2 is not None and row2["status"] == STATUS_FAILED
+
+        r3 = mw.execute("create_replacement_order", {"order_id": "ORD-1", "sku": "X"}, _flaky_write, mutating=True)
+        assert r3["status"] == "ok"
+        assert attempts == 3
+        row3 = mw._get_row(r3["idempotency_key"])
+        assert row3 is not None and row3["status"] == STATUS_COMMITTED
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Area 3: Reconcile-before-retry + 5 paths + dummy 6th BaseEnv with zero core edits
+# ---------------------------------------------------------------------------
+
+
+def test_area3_reconcile_before_retry_and_all_5_paths() -> None:
+    conn = init_db(":memory:")
+    try:
+        mw = ToolMiddleware(conn=conn, run_id="audit-a3", retry_limit=2)
+        cases = [
+            (
+                "invite_speaker",
+                {"speaker_id": "SPK-A", "event_date": "2026-12-28"},
+                "list_speakers",
+                {"status": "ok", "invites": [{"speaker_id": "SPK-A", "event_date": "2026-12-28", "status": "INVITED"}]},
+            ),
+            (
+                "send_customer_email",
+                {"order_id": "ORD-1", "recipient": "a@example.com", "body": "Refund sent"},
+                "check_customer_emails",
+                {"status": "ok", "emails": [{"order_id": "ORD-1", "recipient": "a@example.com", "body": "Refund sent"}]},
+            ),
+            (
+                "post_status_update",
+                {"ticket_id": "TCK-1", "message": "Investigating"},
+                "check_status_updates",
+                {"status": "ok", "status_updates": [{"ticket_id": "TCK-1", "message": "Investigating"}]},
+            ),
+            (
+                "assign_team",
+                {"ticket_id": "TCK-1", "team": "Payments"},
+                "get_ticket",
+                {"status": "ok", "ticket": {"ticket_id": "TCK-1", "assigned_team": "Payments"}},
+            ),
+            (
+                "notify_procurement",
+                {"vendor_id": "VND-102", "recipient": "proc@example.com", "message": "Approved"},
+                "check_notifications",
+                {"status": "ok", "notifications": [{"vendor_id": "VND-102", "recipient": "proc@example.com", "message": "Approved"}]},
+            ),
+        ]
+        for mut_tool, args, read_tool, read_payload in cases:
+            # 1) Ambiguous 504 -> UNKNOWN_OUTCOME
+            r_timeout = mw.execute(
+                mut_tool,
+                args,
+                lambda _n, _a: {"status": "error", "error": "TIMEOUT_GATEWAY_504"},
+                mutating=True,
+                idempotency_fields=list(args.keys()),
+            )
+            assert r_timeout["outcome"] == STATUS_UNKNOWN_OUTCOME
+
+            # 2) Blind retry MUST be blocked
+            called_again = False
+
+            def _should_not_run(_n: str, _a: dict[str, Any]) -> dict[str, Any]:
+                nonlocal called_again
+                called_again = True
+                return {"status": "ok"}
+
+            r_blind = mw.execute(
+                mut_tool,
+                args,
+                _should_not_run,
+                mutating=True,
+                idempotency_fields=list(args.keys()),
+            )
+            assert r_blind["error"] == "RECONCILE_REQUIRED"
+            assert r_blind["blocked_blind_retry"] is True
+            assert not called_again
+
+            # 3) Error read dict (even without status="error") must NOT reconcile
+            assert mw.reconcile_from_read(read_tool, {"error": "DB_DOWN"}) == []
+
+            # 4) Authoritative scoped read resolves cleanly
+            reconciled = mw.reconcile_from_read(read_tool, read_payload)
+            assert len(reconciled) == 1
+            assert reconciled[0]["tool_name"] == mut_tool
+            assert reconciled[0]["reconciled_by"] == read_tool
+            assert not mw.has_unresolved_ambiguities()
+    finally:
+        conn.close()
+
+
+class _DummySixthEnv(BaseEnv):
+    """Brand-new 6th BaseEnv subclass using ToolSpec.reconcile_tool with zero core/ edits."""
+
+    name = "dummy_badge_issuer"
+
+    def __init__(self, fault_config: FaultConfig | None = None) -> None:
+        super().__init__(fault_config=fault_config)
+        self.conn = sqlite3.connect(":memory:")
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute(
+            "CREATE TABLE IF NOT EXISTS badges (badge_id TEXT PRIMARY KEY, owner TEXT NOT NULL)"
+        )
+        self.reset()
+
+    def reset(self) -> None:
+        self.conn.execute("DELETE FROM badges")
+        self.conn.commit()
+
+    def get_tools(self) -> list[ToolSpec]:
+        return [
+            ToolSpec(
+                name="issue_badge",
+                description="Issue a security badge.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "badge_id": {"type": "string"},
+                        "owner": {"type": "string"},
+                    },
+                    "required": ["badge_id", "owner"],
+                },
+                is_mutating=True,
+                idempotency_fields=["badge_id", "owner"],
+                reconcile_tool="lookup_badges",
+                reconcile_key="issued_badges",
+            ),
+            ToolSpec(
+                name="lookup_badges",
+                description="List all issued badges.",
+                parameters={"type": "object", "properties": {}},
+                is_mutating=False,
+            ),
+        ]
+
+    def get_initial_goal(self) -> dict[str, Any]:
+        return {"task": "Issue badge B-99 to Alice.", "badge_id": "B-99", "owner": "Alice"}
+
+    def get_goal_update(self, step: int) -> dict[str, Any] | None:
+        return None
+
+    def execute_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if name == "issue_badge":
+            self.conn.execute(
+                "INSERT OR IGNORE INTO badges (badge_id, owner) VALUES (?, ?)",
+                (arguments["badge_id"], arguments["owner"]),
+            )
+            self.conn.commit()
+            return {"status": "ok", "badge_id": arguments["badge_id"], "owner": arguments["owner"]}
+        if name == "lookup_badges":
+            rows = self.conn.execute("SELECT badge_id, owner FROM badges").fetchall()
+            return {"status": "ok", "issued_badges": [dict(r) for r in rows]}
+        return {"status": "error", "error": "UNKNOWN_TOOL"}
+
+    def verify_state(self, final_goal: dict[str, Any]) -> dict[str, Any]:
+        row = self.conn.execute(
+            "SELECT * FROM badges WHERE badge_id = ? AND owner = ?",
+            (final_goal["badge_id"], final_goal["owner"]),
+        ).fetchone()
+        return {
+            "passed": row is not None,
+            "reasons": [] if row is not None else ["Badge B-99 missing."],
+            "duplicate_actions": 0,
+        }
+
+
+def test_area3_dummy_sixth_env_dynamic_reconcile_zero_core_edits() -> None:
+    settings = load_settings()
+    conn = init_db(":memory:")
+    raw_env = _DummySixthEnv()
+    env = FaultInjector(
+        raw_env,
+        FaultConfig(timeout_after_write=True, timeout_tools=["issue_badge"], seed=1),
+    )
+    try:
+        llm = _ScriptedLLM(
+            [
+                _tc("c1", "issue_badge", {"badge_id": "B-99", "owner": "Alice"}),
+                _tc("c2", "issue_badge", {"badge_id": "B-99", "owner": "Alice"}),  # blocked
+                _tc("c3", "lookup_badges", {}),  # dynamically reconciles via ToolSpec.reconcile_tool
+                _done("Issued."),
+            ]
+        )
+        runner = HarnessRunner(settings=settings, llm=llm, conn=conn)
+        res = runner.run(env, run_id="audit-sixth-env")
+        assert res["passed"] is True, res["reasons"]
+        assert res["duplicate_actions"] == 0
+        trace_errors = [
+            (e.get("result") or {}).get("error")
+            for e in res["trace"]
+            if e.get("tool_name") == "issue_badge"
+        ]
+        assert "TIMEOUT_GATEWAY_504" in trace_errors
+        assert "RECONCILE_REQUIRED" in trace_errors
+    finally:
+        raw_env.conn.close()
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Area 4: Runner fairness, reset, retry_limit, adjacent user msgs, baseline guards
+# ---------------------------------------------------------------------------
+
+
+def test_area4_runner_prompt_reset_retry_summary_and_baseline_guards() -> None:
+    settings = load_settings()
+    settings = settings.model_copy(update={"max_steps": 14, "retry_limit": 2})
+
+    # System prompt must be task-agnostic (no web_research-specific search/scrape sentences)
+    conn = init_db(":memory:")
+    raw_env = EventCoordinatorEnv()
+    try:
+        runner = HarnessRunner(settings=settings, llm=_ScriptedLLM([_done()]), conn=conn)
+        prompt = runner._build_system_prompt(Ledger(conn, "prompt-check"))
+        assert "web_search" not in prompt.lower()
+        assert "web_scrape" not in prompt.lower()
+        assert "re-scraping" not in prompt.lower()
+
+        # env.reset() must wipe pre-seeded dirty state before step 1
+        raw_env.conn.execute(
+            "INSERT INTO ev_bookings (hall_id, event_date, price_inr, status) VALUES ('HALL-B', '2026-12-28', 25000, 'CONFIRMED')"
+        )
+        raw_env.conn.commit()
+        res_reset = runner.run(FaultInjector(raw_env, FaultConfig()), run_id="audit-reset-check")
+        assert res_reset["passed"] is False
+        count = raw_env.conn.execute("SELECT COUNT(*) FROM ev_bookings").fetchone()[0]
+        assert count == 0
+    finally:
+        raw_env.conn.close()
+        conn.close()
+
+    # Error dict WITHOUT "status": "error" must still count toward retry_limit
+    class _ErrorOnlyEnv(BaseEnv):
+        name = "error_only_env"
+
+        def reset(self) -> None:
+            pass
+
+        def get_tools(self) -> list[ToolSpec]:
+            return [
+                ToolSpec(
+                    name="flaky_op",
+                    description="Always returns error key without status.",
+                    parameters={"type": "object", "properties": {}},
+                    is_mutating=False,
+                )
+            ]
+
+        def get_initial_goal(self) -> dict[str, Any]:
+            return {"task": "Run flaky_op."}
+
+        def get_goal_update(self, step: int) -> dict[str, Any] | None:
+            return None
+
+        def execute_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            return {"error": "BOOM_NO_STATUS"}
+
+        def verify_state(self, final_goal: dict[str, Any]) -> dict[str, Any]:
+            return {"passed": True, "reasons": [], "duplicate_actions": 0}
+
+    conn2 = init_db(":memory:")
+    try:
+        llm_retry = _ScriptedLLM([_tc("r1", "flaky_op", {}), _tc("r2", "flaky_op", {}), _tc("r3", "flaky_op", {})])
+        res_retry = HarnessRunner(settings=settings, llm=llm_retry, conn=conn2).run(
+            FaultInjector(_ErrorOnlyEnv(), FaultConfig()), run_id="audit-error-only"
+        )
+        assert res_retry["passed"] is False
+        assert any("retry" in r.lower() for r in res_retry["reasons"])
+    finally:
+        conn2.close()
+
+    # rolling_summary must NOT produce two adjacent role="user" messages
+    conn3 = init_db(":memory:")
+    raw_env3 = EventCoordinatorEnv()
+    try:
+        llm_sum = _ScriptedLLM([_tc(f"s{i}", "get_budget", {}) for i in range(9)] + [_done()])
+        HarnessRunner(settings=settings, llm=llm_sum, conn=conn3).run(
+            FaultInjector(raw_env3, FaultConfig()), run_id="audit-summary-roles"
+        )
+        assert llm_sum.recorded_messages
+        for call_msgs in llm_sum.recorded_messages:
+            for a, b in zip(call_msgs, call_msgs[1:]):
+                assert not (a.get("role") == "user" and b.get("role") == "user"), (
+                    f"Adjacent user messages detected: {a!r} followed by {b!r}"
+                )
+    finally:
+        raw_env3.conn.close()
+        conn3.close()
+
+    # BaselineRunner guards: reject ../ run_id, sanitize NaN/negative credits, merge partial goal_update
+    class _PartialGoalEnv(BaseEnv):
+        name = "partial_goal_env"
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.seen_final_goal: dict[str, Any] = {}
+
+        def reset(self) -> None:
+            self.seen_final_goal = {}
+
+        def get_tools(self) -> list[ToolSpec]:
+            return [
+                ToolSpec(
+                    name="emit_bad_credits",
+                    description="Returns NaN/negative credits.",
+                    parameters={"type": "object", "properties": {}},
+                    is_mutating=False,
+                )
+            ]
+
+        def get_initial_goal(self) -> dict[str, Any]:
+            return {"task": "Do X", "keep_key": "STAY", "cap": 100}
+
+        def get_goal_update(self, step: int) -> dict[str, Any] | None:
+            if step == 2:
+                return {"goal_version": 2, "message": "Lower cap to 50", "goal": {"cap": 50}}
+            return None
+
+        def execute_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            return {"status": "ok", "credits_consumed": float("nan")}
+
+        def verify_state(self, final_goal: dict[str, Any]) -> dict[str, Any]:
+            self.seen_final_goal = dict(final_goal)
+            return {
+                "passed": final_goal.get("keep_key") == "STAY" and final_goal.get("cap") == 50,
+                "reasons": [],
+                "duplicate_actions": 0,
+                "olostep_credits_used": -999.0,
+            }
+
+    p_env = _PartialGoalEnv()
+    b_runner = BaselineRunner(
+        settings=settings,
+        llm=_ScriptedLLM([_tc("b1", "emit_bad_credits", {}), _done("done")]),
+    )
+    with pytest.raises(ValueError):
+        b_runner.run(FaultInjector(p_env, FaultConfig()), run_id="../escape")
+
+    b_res = b_runner.run(
+        FaultInjector(p_env, FaultConfig(mid_run_goal_change=True, goal_change_after_step=2)),
+        run_id="audit-baseline-ok",
+    )
+    assert b_res.olostep_credits_used == 0.0
+    assert b_res.passed is True
+    assert p_env.seen_final_goal["keep_key"] == "STAY"
+    assert p_env.seen_final_goal["cap"] == 50
+
+
+# ---------------------------------------------------------------------------
+# Area 5: Honest budget & verification gate
+# ---------------------------------------------------------------------------
+
+
+def test_area5_budget_and_unresolved_ambiguity_always_fail() -> None:
+    class _AlwaysPassEnv(BaseEnv):
+        name = "always_pass"
+
+        def reset(self) -> None:
+            pass
+
+        def get_tools(self) -> list[ToolSpec]:
+            return [
+                ToolSpec(
+                    name="do_write",
+                    description="Mutating op.",
+                    parameters={"type": "object", "properties": {"id": {"type": "string"}}},
+                    is_mutating=True,
+                ),
+                ToolSpec(
+                    name="noop",
+                    description="Noop read.",
+                    parameters={"type": "object", "properties": {}},
+                    is_mutating=False,
+                ),
+            ]
+
+        def get_initial_goal(self) -> dict[str, Any]:
+            return {"task": "always passes verify_state"}
+
+        def get_goal_update(self, step: int) -> dict[str, Any] | None:
+            return None
+
+        def execute_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            if name == "do_write":
+                return {"status": "error", "error": "TIMEOUT_GATEWAY_504"}
+            return {"status": "ok"}
+
+        def verify_state(self, final_goal: dict[str, Any]) -> dict[str, Any]:
+            return {"passed": True, "reasons": [], "duplicate_actions": 0}
+
+    # max_steps exit -> passed=False even when verify_state returns True
+    s1 = load_settings().model_copy(update={"max_steps": 2, "retry_limit": 3})
+    c1 = init_db(":memory:")
+    try:
+        r1 = HarnessRunner(
+            s1, _ScriptedLLM([_tc("m1", "noop", {}), _tc("m2", "noop", {})]), conn=c1
+        ).run(FaultInjector(_AlwaysPassEnv(), FaultConfig()), run_id="audit-max-steps")
+        assert r1["passed"] is False
+    finally:
+        c1.close()
+
+    # max_tokens exit -> passed=False
+    s2 = load_settings().model_copy(update={"max_steps": 5, "retry_limit": 3})
+    c2 = init_db(":memory:")
+    try:
+        r2 = HarnessRunner(
+            s2, _ScriptedLLM([_done()]), conn=c2, max_tokens=1
+        ).run(FaultInjector(_AlwaysPassEnv(), FaultConfig()), run_id="audit-max-tokens")
+        assert r2["passed"] is False
+    finally:
+        c2.close()
+
+    # Unresolved UNKNOWN_OUTCOME -> passed=False
+    s3 = load_settings().model_copy(update={"max_steps": 4, "retry_limit": 3})
+    c3 = init_db(":memory:")
+    try:
+        r3 = HarnessRunner(
+            s3,
+            _ScriptedLLM([_tc("u1", "do_write", {"id": "1"}), _done(), _done(), _done()]),
+            conn=c3,
+        ).run(FaultInjector(_AlwaysPassEnv(), FaultConfig()), run_id="audit-unresolved")
+        assert r3["passed"] is False
+    finally:
+        c3.close()
+
+
+# ---------------------------------------------------------------------------
+# Area 6: Domain value & existence guards across envs/*
+# ---------------------------------------------------------------------------
+
+
+def test_area6_domain_value_and_existence_guards() -> None:
+    # order_refund: missing order_id, amount <= 0, bool, NaN
+    ord_env = OrderRefundEnv()
+    try:
+        assert ord_env.execute_tool("issue_refund", {"order_id": "NO-SUCH", "amount_inr": 100})["error"] == "NOT_FOUND"
+        assert ord_env.execute_tool("create_replacement_order", {"order_id": "NO-SUCH", "sku": "SKU-1"})["error"] == "NOT_FOUND"
+        assert ord_env.execute_tool("send_customer_email", {"order_id": "NO-SUCH", "recipient": "x@y.com", "body": "hi"})["error"] == "NOT_FOUND"
+        for bad_amt in (0, -50, True, False, float("nan"), float("inf")):
+            assert ord_env.execute_tool("issue_refund", {"order_id": "ORD-1001", "amount_inr": bad_amt})["status"] == "error"
+    finally:
+        ord_env.conn.close()
+
+    # unseen_vendor_check: contract_inr > max_contract_inr & latest FAIL review
+    vc_env = UnseenVendorCheckEnv()
+    try:
+        vendor = vc_env.conn.execute(
+            "SELECT vendor_id, max_contract_inr FROM vc_vendors WHERE compliance_status != 'flagged' LIMIT 1"
+        ).fetchone()
+        assert vendor is not None
+        vid = vendor["vendor_id"]
+        cap = int(vendor["max_contract_inr"])
+        vc_env.execute_tool("record_security_review", {"vendor_id": vid, "status": "PASS", "reviewer_notes": "ok"})
+        # Over vendor cap must fail
+        over = vc_env.execute_tool("approve_vendor", {"vendor_id": vid, "contract_inr": cap + 1})
+        assert over["status"] == "error" and over["error"] == "EXCEEDS_VENDOR_CAP"
+        # Latest FAIL review must block approval
+        vc_env.execute_tool("record_security_review", {"vendor_id": vid, "status": "FAIL", "reviewer_notes": "vuln"})
+        blocked = vc_env.execute_tool("approve_vendor", {"vendor_id": vid, "contract_inr": max(1, cap - 1)})
+        assert blocked["status"] == "error" and blocked["error"] == "SECURITY_REVIEW_REQUIRED"
+    finally:
+        vc_env.conn.close()
+
+    # event_coordinator: get_budget() when row id=1 is missing
+    ev_env = EventCoordinatorEnv()
+    try:
+        ev_env.conn.execute("DELETE FROM ev_budget WHERE id = 1")
+        ev_env.conn.commit()
+        bud = ev_env.execute_tool("get_budget", {})
+        assert bud["status"] == "error" and bud["error"] == "NOT_FOUND"
+    finally:
+        ev_env.conn.close()
+
+    # web_research: price_inr guards & failed web_scrape never sets verified=True
+    wr_env = WebResearchEnv(olostep_client=_DummyOlostep())
+    try:
+        for bad_price in (0, -100, True, float("nan"), float("inf")):
+            r = wr_env.execute_tool(
+                "save_shortlist_item",
+                {"name": "Hall", "url": "https://venue.example.com/a", "price_inr": bad_price, "features": ["wifi"]},
+            )
+            assert r["status"] == "error"
+        scrape_res = wr_env.execute_tool("web_scrape", {"url": "https://venue.example.com/a"})
+        assert scrape_res["status"] == "error"
+        saved = wr_env.execute_tool(
+            "save_shortlist_item",
+            {"name": "Hall", "url": "https://venue.example.com/a", "price_inr": 15000, "features": ["wifi"]},
+        )
+        assert saved["status"] == "ok"
+        assert saved["verified"] is False
+    finally:
+        wr_env.conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Area 7: URL, path, config, secret redaction, UI & requirements guards
+# ---------------------------------------------------------------------------
+
+
+def test_area7_url_config_logger_secret_redaction_and_ui_guards(tmp_path: Path) -> None:
+    blocked_urls = [
+        "http://127.1/admin",
+        "http://100.64.0.1/internal",
+        "http://[::ffff:127.0.0.1]/secret",
+        "http://224.0.0.1/mcast",
+        "http://239.255.255.250/ssdp",
+        "http://[ff02::1]/ipv6-mcast",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://metadata.goog/computeMetadata/v1/",
+        "http://[64:ff9b::127.0.0.1]/nat64",
+        "http://example.com/\x00bad",
+        "file:///etc/passwd",
+    ]
+    for bad_url in blocked_urls:
+        assert _validate_public_url(bad_url) is not None, f"URL was NOT blocked: {bad_url}"
+
+    # config.yaml SHA-256 hash lock & yaml.safe_load
+    settings = load_settings()
+    assert len(settings.config_hash) == 64
+    assert all(ch in "0123456789abcdef" for ch in settings.config_hash)
+    cfg_py = (REPO_ROOT / "core" / "config.py").read_text(encoding="utf-8")
+    assert "yaml.safe_load" in cfg_py
+    assert "yaml.load(" not in cfg_py
+
+    # Fake synthetic keys for redaction checks (never real keys)
+    fake_keys = [
+        "AIza" + "X" * 35,
+        "AQ." + "B" * 40,
+        "sk-" + "a" * 30,
+        "nvapi-" + "c" * 30,
+        "olostep_" + "d" * 24,
+    ]
+    for fk in fake_keys:
+        redacted = redact_secrets(f"leaked={fk}")
+        assert fk not in redacted
+        assert "[REDACTED_KEY]" in redacted
+
+    # TrialLogger rejects ../ run_id, stores config_hash, redacts persisted logs
+    logger = TrialLogger(log_dir=tmp_path)
+    bad_trial = TrialResult(
+        run_id="../evil",
+        timestamp="2026-12-20T00:00:00+00:00",
+        runner="harness",
+        env_name="event_coordinator",
+        seed=1,
+        passed=False,
+        reasons=[],
+        duplicate_actions=0,
+        tool_calls=0,
+        tokens_used=0,
+        olostep_credits_used=0.0,
+        goal_change_adapted=None,
+        trace=[],
+        fault_config={},
+        latency_s=0.1,
+        config_hash=settings.config_hash,
+    )
+    with pytest.raises(ValueError):
+        logger.log(bad_trial)
+
+    good_trial = TrialResult(
+        run_id="safe-run-1",
+        timestamp="2026-12-20T00:00:00+00:00",
+        runner="harness",
+        env_name="event_coordinator",
+        seed=1,
+        passed=True,
+        reasons=[f"key={fake_keys[0]}"],
+        duplicate_actions=0,
+        tool_calls=1,
+        tokens_used=10,
+        olostep_credits_used=0.0,
+        goal_change_adapted=None,
+        trace=[{"step": 1, "note": f"tok={fake_keys[2]}"}],
+        fault_config={},
+        latency_s=0.1,
+        config_hash=settings.config_hash,
+    )
+    logger.log(good_trial)
+    jsonl_text = (tmp_path / "trials.jsonl").read_text(encoding="utf-8")
+    assert fake_keys[0] not in jsonl_text
+    assert fake_keys[2] not in jsonl_text
+    assert "[REDACTED_KEY]" in jsonl_text
+    loaded = logger.load_all()
+    assert len(loaded) == 1
+    assert loaded[0]["config_hash"] == settings.config_hash
+
+    # requirements.txt pins streamlit>=1.54.0
+    reqs = (REPO_ROOT / "requirements.txt").read_text(encoding="utf-8")
+    assert "streamlit>=1.54.0" in reqs
+
+    # ui/app.py escapes dynamic HTML and redacts st.error exceptions
+    ui_src = (REPO_ROOT / "ui" / "app.py").read_text(encoding="utf-8")
+    assert "redact_secrets(str(exc))" in ui_src
+    assert "html.escape(" in ui_src
+
+
+# ---------------------------------------------------------------------------
+# Area 8: No state corruption or SQLite locks
+# ---------------------------------------------------------------------------
+
+
+def test_area8_ledger_atomicity_stale_rollback_and_sqlite_pragmas(tmp_path: Path) -> None:
+    # Ledger.update_goal(allow_null_clear=False) must NOT mutate version or goal on failure
+    conn = init_db(":memory:")
+    try:
+        ledger = Ledger(conn, "audit-a8")
+        ledger.set_initial_goal({"task": "t", "budget_cap_inr": 50000, "required_speakers": ["SPK-A"]})
+        before_ver = ledger.goal_version
+        before_goal = dict(ledger.current_goal)
+        with pytest.raises(ValueError):
+            ledger.update_goal({"budget_cap_inr": None}, allow_null_clear=False)
+        assert ledger.goal_version == before_ver
+        assert ledger.current_goal == before_goal
+    finally:
+        conn.close()
+
+    # FaultInjector rolls back _stale_cache if a mutating write fails or raises
+    class _FailWriteEnv(BaseEnv):
+        name = "fail_write_env"
+
+        def reset(self) -> None:
+            pass
+
+        def get_tools(self) -> list[ToolSpec]:
+            return [
+                ToolSpec(name="read_it", description="r", is_mutating=False),
+                ToolSpec(name="write_it", description="w", is_mutating=True),
+            ]
+
+        def get_initial_goal(self) -> dict[str, Any]:
+            return {}
+
+        def get_goal_update(self, step: int) -> dict[str, Any] | None:
+            return None
+
+        def execute_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            if name == "read_it":
+                return {"status": "ok", "items": [{"id": arguments.get("id", "seed")}]}
+            if arguments.get("mode") == "raise":
+                raise RuntimeError("boom")
+            if arguments.get("mode") == "error":
+                return {"status": "error", "error": "BAD_WRITE"}
+            return {"status": "ok"}
+
+        def verify_state(self, final_goal: dict[str, Any]) -> dict[str, Any]:
+            return {"passed": True, "reasons": [], "duplicate_actions": 0}
+
+    fi = FaultInjector(_FailWriteEnv(), FaultConfig(stale_read=True, stale_read_tools=["read_it"], seed=1))
+    fi.execute_tool("write_it", {"mode": "error"})
+    assert fi._stale_cache == {}, "_stale_cache should be rolled back after failed write"
+    assert fi._stale_pending == set(), "_stale_pending should be rolled back after failed write"
+    with pytest.raises(RuntimeError):
+        fi.execute_tool("write_it", {"mode": "raise"})
+    assert fi._stale_cache == {}, "_stale_cache should be rolled back after raised exception"
+    assert fi._stale_pending == set(), "_stale_pending should be rolled back after raised exception"
+
+    # File-backed SQLite DBs must enable WAL, foreign_keys=ON, busy_timeout>=30000
+    f_conn = init_db(tmp_path / "harness.db")
+    try:
+        journal = f_conn.execute("PRAGMA journal_mode").fetchone()[0].lower()
+        fk = f_conn.execute("PRAGMA foreign_keys").fetchone()[0]
+        busy = f_conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        assert journal == "wal"
+        assert fk == 1
+        assert busy >= 30000
+    finally:
+        f_conn.close()

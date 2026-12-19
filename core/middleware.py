@@ -5,9 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import sqlite3
 import unicodedata
 from typing import Any, Callable
+
+_NUMERIC_STR_RE = re.compile(r"^-?(?:0|[1-9]\d*)(?:\.\d+)?$")
+_MAX_TOOL_OUTPUT_CHARS = 8000
 
 STATUS_IN_FLIGHT = "IN_FLIGHT"
 STATUS_COMMITTED = "COMMITTED"
@@ -30,7 +34,12 @@ def _normalize_value(value: Any) -> Any:
     if isinstance(value, str):
         cleaned = unicodedata.normalize("NFKC", value)
         cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
-        return " ".join(cleaned.casefold().strip().split())
+        collapsed = " ".join(cleaned.casefold().strip().split())
+        if _NUMERIC_STR_RE.match(collapsed):
+            num = float(collapsed)
+            if math.isfinite(num):
+                return int(num) if num.is_integer() else num
+        return collapsed
     if value is None or isinstance(value, bool):
         return value
     if isinstance(value, int):
@@ -231,7 +240,9 @@ def _extract_scoped_candidates(
             if src_tool != read_tool_name:
                 continue
             value = read_result.get(resp_key)
-            if isinstance(value, list):
+            if resp_key == "*":
+                candidates.extend(_extract_candidate_records(read_result))
+            elif isinstance(value, list):
                 candidates.extend(item for item in value if isinstance(item, dict))
             elif isinstance(value, dict):
                 candidates.append(value)
@@ -239,6 +250,77 @@ def _extract_scoped_candidates(
     if mutating_tool_name in _KNOWN_MUTATING_TOOLS or read_tool_name in _KNOWN_READ_TOOLS:
         return []
     return _extract_candidate_records(read_result)
+
+
+def _scan_bad_values(value: Any, path: str = "arguments") -> str | None:
+    """Recursively reject NUL bytes and non-finite floats before invoking any tool."""
+    if isinstance(value, str):
+        if "\x00" in value:
+            return f"Null byte (\\x00) disallowed in {path}."
+        return None
+    if isinstance(value, bool) or value is None or isinstance(value, int):
+        return None
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return f"Non-finite float {value!r} disallowed in {path}."
+        return None
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if isinstance(k, str) and "\x00" in k:
+                return f"Null byte (\\x00) disallowed in key {k!r}."
+            err = _scan_bad_values(v, f"{path}.{k}")
+            if err is not None:
+                return err
+        return None
+    if isinstance(value, (list, tuple)):
+        for i, item in enumerate(value):
+            err = _scan_bad_values(item, f"{path}[{i}]")
+            if err is not None:
+                return err
+        return None
+    return None
+
+
+def _validate_against_schema(arguments: dict[str, Any], schema: dict[str, Any] | None) -> str | None:
+    """Validate arguments against a tool's JSON Schema (extra kwargs & bool-as-number)."""
+    if not isinstance(schema, dict):
+        return None
+    props = schema.get("properties")
+    if isinstance(props, dict) and schema.get("additionalProperties", False) is False:
+        extra = sorted(set(arguments.keys()) - set(props.keys()))
+        if extra:
+            return f"Unexpected argument(s): {extra}."
+    if isinstance(props, dict):
+        for key, val in arguments.items():
+            spec = props.get(key)
+            if not isinstance(spec, dict):
+                continue
+            expected_type = spec.get("type")
+            if expected_type in ("integer", "number") and isinstance(val, bool):
+                return f"Boolean value {val!r} is not allowed for numeric field {key!r}."
+    return None
+
+
+def _truncate_tool_output(result: Any, max_chars: int = _MAX_TOOL_OUTPUT_CHARS) -> Any:
+    """Cap oversized tool responses so 100KB+ payloads never crash context limits."""
+    if not isinstance(result, dict):
+        return result
+    try:
+        raw = json.dumps(result, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return result
+    if len(raw) <= max_chars:
+        return result
+    out: dict[str, Any] = {
+        "truncated": True,
+        "marker": "[TRUNCATED]",
+        "original_chars": len(raw),
+    }
+    for meta_key in ("status", "error", "outcome", "idempotency_key", "url", "cached", "credits_consumed"):
+        if meta_key in result:
+            out[meta_key] = result[meta_key]
+    out["preview"] = raw[: max(200, max_chars - 300)] + "... [TRUNCATED]"
+    return out
 
 
 class ToolMiddleware:
@@ -250,11 +332,20 @@ class ToolMiddleware:
         run_id: str,
         retry_limit: int,
         allowed_tools: set[str] | frozenset[str] | None = None,
+        tool_schemas: dict[str, dict[str, Any]] | None = None,
+        reconciliation_sources: dict[str, list[tuple[str, str]]] | None = None,
     ) -> None:
         self.conn = conn
         self.run_id = run_id
         self.retry_limit = int(retry_limit)
         self.allowed_tools = set(allowed_tools) if allowed_tools is not None else None
+        self.tool_schemas: dict[str, dict[str, Any]] = dict(tool_schemas or {})
+        self.reconciliation_sources: dict[str, list[tuple[str, str]]] = {
+            k: list(v) for k, v in _DEFAULT_RECONCILIATION_SOURCES.items()
+        }
+        if reconciliation_sources:
+            for k, v in reconciliation_sources.items():
+                self.reconciliation_sources[k] = list(v)
         self._pending_args: dict[str, dict[str, Any]] = {}
         try:
             cols = {
@@ -313,33 +404,34 @@ class ToolMiddleware:
                 if args_dict is not None
                 else None
             )
-            self.conn.execute(
-                """
-                INSERT INTO idempotency_keys
-                    (idempotency_key, run_id, tool_name, args_hash, args_json, status, response_json, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
-                ON CONFLICT(idempotency_key) DO UPDATE SET
-                    args_json = COALESCE(excluded.args_json, idempotency_keys.args_json),
-                    status = excluded.status,
-                    response_json = COALESCE(excluded.response_json, idempotency_keys.response_json),
-                    updated_at = datetime('now')
-                """,
-                (idempotency_key, self.run_id, tool_name, args_hash, args_json, status, response_json),
-            )
+            with self.conn:
+                self.conn.execute(
+                    """
+                    INSERT INTO idempotency_keys
+                        (idempotency_key, run_id, tool_name, args_hash, args_json, status, response_json, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
+                    ON CONFLICT(idempotency_key) DO UPDATE SET
+                        args_json = COALESCE(excluded.args_json, idempotency_keys.args_json),
+                        status = excluded.status,
+                        response_json = COALESCE(excluded.response_json, idempotency_keys.response_json),
+                        updated_at = datetime('now')
+                    """,
+                    (idempotency_key, self.run_id, tool_name, args_hash, args_json, status, response_json),
+                )
         else:
-            self.conn.execute(
-                """
-                INSERT INTO idempotency_keys
-                    (idempotency_key, run_id, tool_name, args_hash, status, response_json, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
-                ON CONFLICT(idempotency_key) DO UPDATE SET
-                    status = excluded.status,
-                    response_json = COALESCE(excluded.response_json, idempotency_keys.response_json),
-                    updated_at = datetime('now')
-                """,
-                (idempotency_key, self.run_id, tool_name, args_hash, status, response_json),
-            )
-        self.conn.commit()
+            with self.conn:
+                self.conn.execute(
+                    """
+                    INSERT INTO idempotency_keys
+                        (idempotency_key, run_id, tool_name, args_hash, status, response_json, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+                    ON CONFLICT(idempotency_key) DO UPDATE SET
+                        status = excluded.status,
+                        response_json = COALESCE(excluded.response_json, idempotency_keys.response_json),
+                        updated_at = datetime('now')
+                    """,
+                    (idempotency_key, self.run_id, tool_name, args_hash, status, response_json),
+                )
 
     def get_unresolved_keys(self) -> list[dict[str, Any]]:
         """Return all ``UNKNOWN_OUTCOME`` idempotency records for this run."""
@@ -418,14 +510,14 @@ class ToolMiddleware:
         Only transitions a key to ``COMMITTED`` on positive evidence from a scoped
         authoritative read tool so unrelated reads never falsely reconcile writes.
         """
-        if not isinstance(read_result, dict) or read_result.get("status") == "error":
+        if not isinstance(read_result, dict) or read_result.get("status") == "error" or bool(read_result.get("error")):
             return []
         unresolved = self.get_unresolved_keys()
         if not unresolved:
             return []
 
         sources = (
-            _DEFAULT_RECONCILIATION_SOURCES
+            self.reconciliation_sources
             if reconciliation_sources is None
             else reconciliation_sources
         )
@@ -487,6 +579,19 @@ class ToolMiddleware:
             "matches": reconciled,
         }
 
+    def register_reconciliation_source(
+        self,
+        mutating_tool: str,
+        read_tool: str,
+        response_key: str | None = None,
+    ) -> None:
+        """Register a dynamic ToolSpec.reconcile_tool mapping with zero core/ edits."""
+        existing = list(self.reconciliation_sources.get(mutating_tool, []))
+        pair = (read_tool, response_key or "*")
+        if pair not in existing:
+            existing.insert(0, pair)
+        self.reconciliation_sources[mutating_tool] = existing
+
     def execute(
         self,
         tool_name: str,
@@ -495,8 +600,14 @@ class ToolMiddleware:
         mutating: bool = False,
         idempotency_fields: list[str] | None = None,
         scope: str = "default",
+        tool_schema: dict[str, Any] | None = None,
+        reconcile_tool: str | None = None,
+        reconcile_key: str | None = None,
     ) -> dict[str, Any]:
-        """Execute a tool call with allowlist, idempotency, and ambiguity protection."""
+        """Execute a tool call with allowlist, strict arg checks, idempotency, and truncation."""
+        if reconcile_tool:
+            self.register_reconciliation_source(tool_name, reconcile_tool, reconcile_key)
+
         if self.allowed_tools is not None and tool_name not in self.allowed_tools:
             return {
                 "status": "error",
@@ -511,9 +622,26 @@ class ToolMiddleware:
                 "message": "Tool arguments could not be parsed as valid JSON object.",
             }
 
+        bad_val_err = _scan_bad_values(arguments)
+        if bad_val_err is not None:
+            return {
+                "status": "error",
+                "error": "INVALID_ARGS",
+                "message": bad_val_err,
+            }
+
+        schema = tool_schema if tool_schema is not None else self.tool_schemas.get(tool_name)
+        schema_err = _validate_against_schema(arguments, schema)
+        if schema_err is not None:
+            return {
+                "status": "error",
+                "error": "INVALID_ARGS",
+                "message": schema_err,
+            }
+
         if not mutating:
             try:
-                return call_fn(tool_name, arguments)
+                return _truncate_tool_output(call_fn(tool_name, arguments))
             except Exception as exc:
                 if _is_ambiguous_exception(exc):
                     return {
@@ -546,9 +674,10 @@ class ToolMiddleware:
             status = existing["status"]
             if status == STATUS_COMMITTED:
                 cached = json.loads(existing["response_json"] or "{}")
-                cached["skipped_duplicate"] = True
-                cached["idempotency_key"] = key
-                return cached
+                out = dict(_truncate_tool_output(cached)) if isinstance(cached, dict) else {"value": cached}
+                out["skipped_duplicate"] = True
+                out["idempotency_key"] = key
+                return out
             if status in {STATUS_UNKNOWN_OUTCOME, STATUS_IN_FLIGHT}:
                 return {
                     "status": "error",
@@ -622,6 +751,6 @@ class ToolMiddleware:
 
         self._set_status(key, tool_name, args_hash, STATUS_COMMITTED, response=result)
         self._pending_args.pop(key, None)
-        out = dict(result)
+        out = dict(_truncate_tool_output(result))
         out["idempotency_key"] = key
         return out

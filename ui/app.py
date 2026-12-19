@@ -19,7 +19,7 @@ import streamlit as st
 
 from core.baseline_runner import run_baseline
 from envs.base import FaultConfig
-from eval.logger import TrialLogger, TrialResult
+from eval.logger import TrialLogger, TrialResult, redact_secrets
 
 CONFIG_PATH = "config.yaml"
 TRIALS_JSONL_PATH = _REPO_ROOT / "eval" / "logs" / "trials.jsonl"
@@ -833,7 +833,7 @@ def main() -> None:
                 )
                 base_ok = True
             except Exception as exc:
-                st.error(f"Baseline run failed: {exc}")
+                st.error(f"Baseline run failed: {redact_secrets(str(exc))}")
 
             run_harness_fn, stub_reason = _resolve_run_harness()
             if run_harness_fn is None:
@@ -858,7 +858,7 @@ def main() -> None:
                         status.update(label="Harness finished; Baseline failed.", state="error")
                 except Exception as exc:
                     st.session_state["harness_notice"] = None
-                    st.error(f"Harness run failed: {exc}")
+                    st.error(f"Harness run failed: {redact_secrets(str(exc))}")
                     status.update(label="Comparison finished with an error.", state="error")
 
     # --- Instant Top Scoreboard (Zero API Calls) ---

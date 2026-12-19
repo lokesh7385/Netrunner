@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import math
+import re
 import sys
 import time
 import uuid
@@ -26,6 +28,27 @@ SYSTEM_PROMPT = (
     "You are an autonomous task-execution assistant. "
     "Use the available tools to complete the user's goal accurately."
 )
+
+
+_SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+def _validate_run_id(run_id: str | None, prefix: str = "baseline") -> str:
+    if run_id is None:
+        return f"{prefix}-{uuid.uuid4().hex[:8]}"
+    if not _SAFE_RUN_ID_RE.match(run_id):
+        raise ValueError(
+            f"Invalid run_id {run_id!r}. Must match ^[A-Za-z0-9][A-Za-z0-9_-]{{0,63}}$."
+        )
+    return run_id
+
+
+def _safe_credits(value: Any) -> float:
+    try:
+        num = float(value or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return num if math.isfinite(num) and num >= 0.0 else 0.0
 
 
 def _format_goal_prompt(goal: dict[str, Any]) -> str:
@@ -101,7 +124,11 @@ class BaselineRunner:
         logger: TrialLogger | None = None,
     ) -> TrialResult:
         """Execute one raw baseline episode against ``env``."""
-        resolved_run_id = run_id or f"baseline-{env.name}-{seed}-{uuid.uuid4().hex[:8]}"
+        resolved_run_id = (
+            _validate_run_id(run_id)
+            if run_id is not None
+            else f"baseline-{env.name}-{seed}-{uuid.uuid4().hex[:8]}"
+        )
         timestamp = datetime.now(timezone.utc).isoformat()
         start_time = time.perf_counter()
 
@@ -131,7 +158,11 @@ class BaselineRunner:
                     or f"Goal updated: {json.dumps(goal_update.get('goal', {}), ensure_ascii=False)}"
                 )
                 if isinstance(goal_update.get("goal"), dict):
-                    final_goal = dict(goal_update["goal"])
+                    merged_goal = dict(final_goal)
+                    if "task" not in goal_update["goal"] and update_message:
+                        merged_goal.pop("task", None)
+                    merged_goal.update(goal_update["goal"])
+                    final_goal = merged_goal
                 messages.append({"role": "user", "content": update_message})
                 trace.append(
                     {
@@ -206,9 +237,9 @@ class BaselineRunner:
                     }
 
                 if isinstance(result, dict):
-                    credits = float(result.get("credits_consumed", 0.0) or 0.0)
+                    credits = _safe_credits(result.get("credits_consumed", 0.0))
                     olostep_credits_used += credits
-                    if error_text is None and result.get("status") == "error":
+                    if error_text is None and (result.get("status") == "error" or bool(result.get("error"))):
                         error_text = str(result.get("error") or result.get("message") or "error")
 
                 trace.append(
@@ -236,7 +267,7 @@ class BaselineRunner:
         duplicate_actions = int(report.get("duplicate_actions", 0))
         olostep_credits_used = max(
             olostep_credits_used,
-            float(report.get("olostep_credits_used", 0.0) or 0.0),
+            _safe_credits(report.get("olostep_credits_used", 0.0)),
         )
         goal_change_adapted: bool | None = (
             passed if goal_change_triggered else None
@@ -259,6 +290,7 @@ class BaselineRunner:
             fault_config=env.fault_config.model_dump(),
             latency_s=latency_s,
             live_olostep=live_olostep,
+            config_hash=self.settings.config_hash,
         )
 
         if logger is not None:

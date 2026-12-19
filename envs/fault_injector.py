@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import random
+import re
 import sqlite3
 import unicodedata
 from typing import Any
+
+_NUMERIC_STR_RE = re.compile(r"^-?(?:0|[1-9]\d*)(?:\.\d+)?$")
 
 from envs.base import BaseEnv, FaultConfig, ToolSpec, open_env_db
 
@@ -45,7 +49,12 @@ def _normalize_for_hash(value: Any) -> Any:
     if isinstance(value, str):
         cleaned = unicodedata.normalize("NFKC", value)
         cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
-        return " ".join(cleaned.casefold().strip().split())
+        collapsed = " ".join(cleaned.casefold().strip().split())
+        if _NUMERIC_STR_RE.match(collapsed):
+            num = float(collapsed)
+            if math.isfinite(num):
+                return int(num) if num.is_integer() else num
+        return collapsed
     if isinstance(value, bool) or value is None:
         return value
     if isinstance(value, float):

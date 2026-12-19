@@ -4,11 +4,27 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import sqlite3
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
+
+_SECRET_PATTERN = re.compile(
+    r"(?:AIza[0-9A-Za-z_-]{16,}|AQ\.[0-9A-Za-z_-]{16,}|sk-[0-9A-Za-z_-]{16,}|nvapi-[0-9A-Za-z_-]{16,}|olostep_[0-9A-Za-z_-]{12,})"
+)
+
+
+def redact_secrets(value: Any) -> Any:
+    """Recursively redact API key patterns from strings, lists, and dicts before logging."""
+    if isinstance(value, str):
+        return _SECRET_PATTERN.sub("[REDACTED_KEY]", value)
+    if isinstance(value, dict):
+        return {k: redact_secrets(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [redact_secrets(item) for item in value]
+    return value
 
 RunnerType = Literal["baseline", "harness"]
 
@@ -31,6 +47,7 @@ CREATE TABLE IF NOT EXISTS trials (
     trace TEXT NOT NULL,
     fault_config TEXT NOT NULL,
     live_olostep INTEGER NOT NULL DEFAULT 0,
+    config_hash TEXT NOT NULL DEFAULT '',
     latency_s REAL NOT NULL
 )
 """
@@ -52,8 +69,9 @@ INSERT OR REPLACE INTO trials (
     trace,
     fault_config,
     live_olostep,
+    config_hash,
     latency_s
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 """
 
 
@@ -77,6 +95,7 @@ class TrialResult:
     fault_config: dict[str, Any]
     latency_s: float
     live_olostep: bool = False
+    config_hash: str = ""
 
 
 class TrialLogger:
@@ -90,9 +109,10 @@ class TrialLogger:
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=5.0)
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout = 5000;")
+        conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA busy_timeout = 30000;")
         conn.execute("PRAGMA journal_mode = WAL;")
         return conn
 
@@ -109,15 +129,21 @@ class TrialLogger:
                     conn.execute(
                         "ALTER TABLE trials ADD COLUMN live_olostep INTEGER NOT NULL DEFAULT 0"
                     )
+                if "config_hash" not in cols:
+                    conn.execute(
+                        "ALTER TABLE trials ADD COLUMN config_hash TEXT NOT NULL DEFAULT ''"
+                    )
         finally:
             conn.close()
 
     def log(self, result: TrialResult) -> None:
-        """Upsert a trial into trials.db first, then append validated JSON to trials.jsonl."""
+        """Upsert a trial into trials.db first, then append validated redacted JSON to trials.jsonl."""
         if result.runner not in ("baseline", "harness"):
             raise ValueError(
                 f"Invalid runner {result.runner!r}; expected 'baseline' or 'harness'."
             )
+        if not result.run_id or any(tok in result.run_id for tok in ("..", "/", "\\", "\x00")):
+            raise ValueError(f"Unsafe run_id {result.run_id!r}.")
 
         credits = float(result.olostep_credits_used)
         if not math.isfinite(credits) or credits < 0.0:
@@ -132,7 +158,14 @@ class TrialLogger:
             else int(bool(result.goal_change_adapted))
         )
 
+        safe_reasons = redact_secrets(result.reasons)
+        safe_trace = redact_secrets(result.trace)
+        safe_fault_config = redact_secrets(result.fault_config)
+
         record = asdict(result)
+        record["reasons"] = safe_reasons
+        record["trace"] = safe_trace
+        record["fault_config"] = safe_fault_config
         record["olostep_credits_used"] = credits
         record["latency_s"] = latency
         serialized_line = json.dumps(record, ensure_ascii=False, allow_nan=False)
@@ -149,15 +182,16 @@ class TrialLogger:
                         result.env_name,
                         int(result.seed),
                         int(bool(result.passed)),
-                        json.dumps(result.reasons, ensure_ascii=False, allow_nan=False),
+                        json.dumps(safe_reasons, ensure_ascii=False, allow_nan=False),
                         int(result.duplicate_actions),
                         int(result.tool_calls),
                         int(result.tokens_used),
                         credits,
                         goal_change_adapted,
-                        json.dumps(result.trace, ensure_ascii=False, allow_nan=False),
-                        json.dumps(result.fault_config, ensure_ascii=False, allow_nan=False),
+                        json.dumps(safe_trace, ensure_ascii=False, allow_nan=False),
+                        json.dumps(safe_fault_config, ensure_ascii=False, allow_nan=False),
                         int(bool(result.live_olostep)),
+                        str(result.config_hash or ""),
                         latency,
                     ),
                 )
@@ -222,6 +256,7 @@ class TrialLogger:
             "trace": cls._safe_json_loads(row["trace"], []),
             "fault_config": cls._safe_json_loads(row["fault_config"], {}),
             "live_olostep": bool(row["live_olostep"]),
+            "config_hash": str(row["config_hash"]) if "config_hash" in row.keys() else "",
             "latency_s": row["latency_s"],
         }
 

@@ -26,6 +26,14 @@ class ToolSpec(BaseModel):
         default_factory=list,
         description="Optional argument keys used to derive deterministic idempotency keys.",
     )
+    reconcile_tool: str | None = Field(
+        default=None,
+        description="Optional authoritative read-only tool name used to reconcile ambiguous writes.",
+    )
+    reconcile_key: str | None = Field(
+        default=None,
+        description="Optional response field key inside reconcile_tool's output holding records.",
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -140,7 +148,7 @@ def open_env_db(
     if conn is not None:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
-        conn.execute("PRAGMA busy_timeout = 5000;")
+        conn.execute("PRAGMA busy_timeout = 30000;")
         return conn, False
 
     target = str(db_path) if db_path is not None else ":memory:"
@@ -149,10 +157,10 @@ def open_env_db(
         path.parent.mkdir(parents=True, exist_ok=True)
         target = str(path)
 
-    opened = sqlite3.connect(target, timeout=5.0)
+    opened = sqlite3.connect(target, timeout=30.0)
     opened.row_factory = sqlite3.Row
     opened.execute("PRAGMA foreign_keys = ON;")
-    opened.execute("PRAGMA busy_timeout = 5000;")
+    opened.execute("PRAGMA busy_timeout = 30000;")
     if target != ":memory:":
         opened.execute("PRAGMA journal_mode = WAL;")
     return opened, True

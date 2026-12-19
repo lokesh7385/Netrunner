@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,10 @@ class Settings(BaseModel):
     live_olostep: bool = Field(
         default=True,
         description="When False, replay cached Olostep responses instead of calling the live API.",
+    )
+    config_hash: str = Field(
+        default="",
+        description="SHA-256 hex digest of config.yaml for reproducibility locking.",
     )
 
     llm_api_key: str = Field(default="", repr=False, description="API key from LLM_API_KEY.")
@@ -116,8 +121,9 @@ def load_settings(
     if not resolved_config.exists():
         raise FileNotFoundError(f"Config file not found: {resolved_config}")
 
-    with resolved_config.open("r", encoding="utf-8") as fh:
-        raw_config = yaml.safe_load(fh) or {}
+    raw_bytes = resolved_config.read_bytes()
+    config_hash = hashlib.sha256(raw_bytes).hexdigest()
+    raw_config = yaml.safe_load(raw_bytes.decode("utf-8")) or {}
 
     if not isinstance(raw_config, dict):
         raise ValueError(f"Expected a YAML mapping in {resolved_config}")
@@ -130,6 +136,7 @@ def load_settings(
     ]
     merged: dict[str, Any] = {
         **raw_config,
+        "config_hash": config_hash,
         "llm_api_key": os.getenv("LLM_API_KEY", "").strip(),
         "llm_api_keys": env_keys,
         "llm_base_url": os.getenv("LLM_BASE_URL", "").strip() or None,

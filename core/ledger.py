@@ -83,12 +83,13 @@ class Ledger:
         self.constraints = {
             k: v for k, v in goal.items() if k not in {"task", "goal_version"}
         }
-        self._upsert("goal", "goal", self.current_goal)
-        self._upsert("goal_version", "goal", self.goal_version)
-        self._upsert("constraints", "constraint", self.constraints)
-        self._upsert("completed_steps", "subtask", self.completed_steps)
-        self._upsert("pending_steps", "subtask", self.pending_steps)
-        self._upsert("ambiguities", "fact", self.ambiguities)
+        with self.conn:
+            self._upsert("goal", "goal", self.current_goal, commit=False)
+            self._upsert("goal_version", "goal", self.goal_version, commit=False)
+            self._upsert("constraints", "constraint", self.constraints, commit=False)
+            self._upsert("completed_steps", "subtask", self.completed_steps, commit=False)
+            self._upsert("pending_steps", "subtask", self.pending_steps, commit=False)
+            self._upsert("ambiguities", "fact", self.ambiguities, commit=False)
 
     def update_goal(
         self, goal_event: Any, *, allow_null_clear: bool = False

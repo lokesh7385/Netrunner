@@ -51,13 +51,22 @@ _BLOCKED_HOSTS = frozenset({"localhost", "metadata.google.internal", "metadata.g
 
 
 def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Return True only when ``ip`` is globally routable (and not CGNAT/NAT64)."""
+    """Return True only when ``ip`` is globally routable unicast (no multicast/CGNAT/NAT64)."""
     if isinstance(ip, ipaddress.IPv6Address):
         if ip.ipv4_mapped is not None:
             ip = ip.ipv4_mapped
         elif ip in _NAT64_NETWORK:
             return False
     if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NETWORK:
+        return False
+    if (
+        ip.is_multicast
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_unspecified
+    ):
         return False
     return bool(ip.is_global)
 
