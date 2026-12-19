@@ -253,6 +253,75 @@ def _scan_bad_values(value: Any, path: str = "arguments") -> str | None:
     return None
 
 
+def _validate_value_against_spec(field: str, val: Any, spec: dict[str, Any]) -> str | None:
+    """Validate one value against its schema spec (types, enum, bounds, length, pattern, items, nested object)."""
+    expected_type = spec.get("type")
+    if expected_type == "integer":
+        if isinstance(val, bool) or not isinstance(val, int):
+            return f"Field {field!r} must be an integer, got {type(val).__name__}."
+    elif expected_type == "number":
+        if isinstance(val, bool) or not isinstance(val, (int, float)):
+            return f"Field {field!r} must be a number, got {type(val).__name__}."
+    elif expected_type == "string":
+        if not isinstance(val, str):
+            return f"Field {field!r} must be a string, got {type(val).__name__}."
+    elif expected_type == "boolean":
+        if not isinstance(val, bool):
+            return f"Field {field!r} must be a boolean, got {type(val).__name__}."
+    elif expected_type == "array":
+        if not isinstance(val, list):
+            return f"Field {field!r} must be an array, got {type(val).__name__}."
+    elif expected_type == "object":
+        if not isinstance(val, dict):
+            return f"Field {field!r} must be an object, got {type(val).__name__}."
+    enum_vals = spec.get("enum")
+    if isinstance(enum_vals, list) and not any(
+        _strict_equal(val, allowed_val) for allowed_val in enum_vals
+    ):
+        return f"Field {field!r} value {val!r} is not in allowed enum {enum_vals!r}."
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        if "minimum" in spec and val < spec["minimum"]:
+            return f"Field {field!r} value {val!r} is below minimum {spec['minimum']!r}."
+        if "maximum" in spec and val > spec["maximum"]:
+            return f"Field {field!r} value {val!r} exceeds maximum {spec['maximum']!r}."
+    if isinstance(val, str):
+        min_length = spec.get("minLength")
+        if isinstance(min_length, int) and not isinstance(min_length, bool) and len(val) < min_length:
+            return f"Field {field!r} length {len(val)} is below minLength {min_length!r}."
+        pattern = spec.get("pattern")
+        if isinstance(pattern, str):
+            try:
+                matched = re.search(pattern, val) is not None
+            except re.error:
+                matched = True
+            if not matched:
+                return f"Field {field!r} value {val!r} does not match pattern {pattern!r}."
+    items_spec = spec.get("items")
+    if isinstance(val, list) and isinstance(items_spec, dict):
+        for index, item in enumerate(val):
+            err = _validate_value_against_spec(f"{field}[{index}]", item, items_spec)
+            if err is not None:
+                return err
+    nested_props = spec.get("properties")
+    if isinstance(val, dict) and isinstance(nested_props, dict):
+        nested_required = spec.get("required")
+        if isinstance(nested_required, list):
+            missing = [k for k in nested_required if k not in val or val[k] is None]
+            if missing:
+                return f"Field {field!r} is missing required argument(s): {missing}."
+        if spec.get("additionalProperties", False) is False:
+            extra = sorted(set(val.keys()) - set(nested_props.keys()))
+            if extra:
+                return f"Field {field!r} has unexpected argument(s): {extra}."
+        for sub_key, sub_val in val.items():
+            sub_spec = nested_props.get(sub_key)
+            if isinstance(sub_spec, dict):
+                err = _validate_value_against_spec(f"{field}.{sub_key}", sub_val, sub_spec)
+                if err is not None:
+                    return err
+    return None
+
+
 def _validate_against_schema(arguments: dict[str, Any], schema: dict[str, Any] | None) -> str | None:
     """Validate arguments strictly against JSON Schema (required, types, enum, bounds, extras)."""
     if not isinstance(schema, dict):
@@ -272,36 +341,20 @@ def _validate_against_schema(arguments: dict[str, Any], schema: dict[str, Any] |
             spec = props.get(key)
             if not isinstance(spec, dict):
                 continue
-            expected_type = spec.get("type")
-            if expected_type == "integer":
-                if isinstance(val, bool) or not isinstance(val, int):
-                    return f"Field {key!r} must be an integer, got {type(val).__name__}."
-            elif expected_type == "number":
-                if isinstance(val, bool) or not isinstance(val, (int, float)):
-                    return f"Field {key!r} must be a number, got {type(val).__name__}."
-            elif expected_type == "string":
-                if not isinstance(val, str):
-                    return f"Field {key!r} must be a string, got {type(val).__name__}."
-            elif expected_type == "boolean":
-                if not isinstance(val, bool):
-                    return f"Field {key!r} must be a boolean, got {type(val).__name__}."
-            elif expected_type == "array":
-                if not isinstance(val, list):
-                    return f"Field {key!r} must be an array, got {type(val).__name__}."
-            elif expected_type == "object":
-                if not isinstance(val, dict):
-                    return f"Field {key!r} must be an object, got {type(val).__name__}."
-            enum_vals = spec.get("enum")
-            if isinstance(enum_vals, list) and not any(
-                _strict_equal(val, allowed_val) for allowed_val in enum_vals
-            ):
-                return f"Field {key!r} value {val!r} is not in allowed enum {enum_vals!r}."
-            if isinstance(val, (int, float)) and not isinstance(val, bool):
-                if "minimum" in spec and val < spec["minimum"]:
-                    return f"Field {key!r} value {val!r} is below minimum {spec['minimum']!r}."
-                if "maximum" in spec and val > spec["maximum"]:
-                    return f"Field {key!r} value {val!r} exceeds maximum {spec['maximum']!r}."
+            err = _validate_value_against_spec(key, val, spec)
+            if err is not None:
+                return err
     return None
+
+
+def _redact_for_storage(value: Any) -> Any:
+    """Apply ``eval.logger.redact_secrets`` before persisting args/responses to SQLite."""
+    try:
+        from eval.logger import redact_secrets
+
+        return redact_secrets(value)
+    except Exception:
+        return value
 
 
 def _truncate_tool_output(result: Any, max_chars: int = _MAX_TOOL_OUTPUT_CHARS) -> Any:
@@ -390,10 +443,14 @@ class ToolMiddleware:
         response: dict[str, Any] | None = None,
         args_dict: dict[str, Any] | None = None,
     ) -> None:
-        response_json = json.dumps(response, ensure_ascii=False) if response is not None else None
+        response_json = (
+            json.dumps(_redact_for_storage(response), ensure_ascii=False)
+            if response is not None
+            else None
+        )
         if self._has_args_json:
             args_json = (
-                json.dumps(args_dict, ensure_ascii=False)
+                json.dumps(_redact_for_storage(args_dict), ensure_ascii=False)
                 if args_dict is not None
                 else None
             )
@@ -653,6 +710,11 @@ class ToolMiddleware:
             raise ValueError(
                 f"Wildcard or empty reconcile_key rejected for {mutating_tool!r} -> {read_tool!r}."
             )
+        if read_tool in _KNOWN_MUTATING_TOOLS:
+            raise ValueError(
+                f"Mutating tool {read_tool!r} cannot be used as a reconciliation read tool "
+                f"for {mutating_tool!r}."
+            )
         existing = list(self.reconciliation_sources.get(mutating_tool, []))
         pair = (read_tool, response_key)
         if pair not in existing:
@@ -716,10 +778,13 @@ class ToolMiddleware:
                         "error": "TIMEOUT_GATEWAY_504",
                         "message": f"Read call timed out: {exc}",
                     }
-                return {
+                exc_out = _truncate_tool_output(
+                    {"status": "error", "error": "TOOL_EXCEPTION", "message": str(exc)}
+                )
+                return exc_out if isinstance(exc_out, dict) else {
                     "status": "error",
                     "error": "TOOL_EXCEPTION",
-                    "message": str(exc),
+                    "message": str(exc)[:_MAX_TOOL_OUTPUT_CHARS],
                 }
             if not isinstance(raw_result, dict):
                 raw_result = {"status": "ok", "value": raw_result}
@@ -776,7 +841,7 @@ class ToolMiddleware:
         stored_args = key_args or dict(arguments)
 
         # Atomic IN_FLIGHT claim inside BEGIN IMMEDIATE to close TOCTOU races.
-        args_json = json.dumps(stored_args, sort_keys=True, ensure_ascii=False)
+        args_json = json.dumps(_redact_for_storage(stored_args), sort_keys=True, ensure_ascii=False)
         claimed, race_row = self._claim_in_flight(key, tool_name, args_hash, args_json)
         if not claimed:
             r_status = race_row["status"] if race_row is not None else STATUS_IN_FLIGHT
@@ -812,14 +877,24 @@ class ToolMiddleware:
                     "idempotency_key": key,
                     "message": f"Mutating tool raised an ambiguous exception; outcome unknown: {exc}",
                 }
-            self._set_status(key, tool_name, args_hash, STATUS_FAILED, response={"error": str(exc)})
+            exc_out = _truncate_tool_output(
+                {
+                    "status": "error",
+                    "error": "TOOL_EXCEPTION",
+                    "idempotency_key": key,
+                    "message": str(exc),
+                }
+            )
+            if not isinstance(exc_out, dict):
+                exc_out = {
+                    "status": "error",
+                    "error": "TOOL_EXCEPTION",
+                    "idempotency_key": key,
+                    "message": str(exc)[:_MAX_TOOL_OUTPUT_CHARS],
+                }
+            self._set_status(key, tool_name, args_hash, STATUS_FAILED, response=exc_out)
             self._pending_args.pop(key, None)
-            return {
-                "status": "error",
-                "error": "TOOL_EXCEPTION",
-                "idempotency_key": key,
-                "message": str(exc),
-            }
+            return exc_out
 
         if not isinstance(result, dict):
             self._set_status(key, tool_name, args_hash, STATUS_UNKNOWN_OUTCOME)

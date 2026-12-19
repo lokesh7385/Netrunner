@@ -65,6 +65,8 @@ class Settings(BaseModel):
         from urllib.parse import urlparse
 
         parsed = urlparse(text)
+        if not parsed.netloc:
+            raise ValueError(f"llm_base_url must include a host (got {text!r}).")
         scheme = (parsed.scheme or "").lower()
         host = (parsed.hostname or "").lower()
         is_loopback = host in {"localhost", "127.0.0.1", "::1"}

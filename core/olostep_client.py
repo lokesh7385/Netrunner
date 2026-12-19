@@ -275,6 +275,31 @@ def _smart_truncate_markdown(
     return combined[:max_chars], True
 
 
+def _sanitize_search_value(key: str, value: Any) -> Any:
+    """Strip Cf chars from a search-result value; wrap external text as untrusted."""
+    if isinstance(value, str):
+        cleaned = _strip_cf_chars(value)
+        if key == "url" or not cleaned:
+            return cleaned
+        return _wrap_untrusted_web_data(cleaned)
+    if isinstance(value, dict):
+        return {k: _sanitize_search_value(str(k), v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_sanitize_search_value(key, item) for item in value]
+    return value
+
+
+def _sanitize_search_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of a web_search payload with Cf-stripped, untrusted-wrapped link text."""
+    out = dict(payload)
+    if isinstance(out.get("query"), str):
+        out["query"] = _strip_cf_chars(out["query"])
+    links = out.get("links")
+    if isinstance(links, list):
+        out["links"] = [_sanitize_search_value("", link) if isinstance(link, dict) else link for link in links]
+    return out
+
+
 def _normalize_links(raw_links: Any) -> list[dict[str, Any]]:
     """Convert SDK link items (dicts or objects) into JSON-safe dicts."""
     if not raw_links:
@@ -402,7 +427,7 @@ class OlostepClient:
 
         cached = self._read_cache(cache_key)
         if cached is not None:
-            return cached
+            return _sanitize_search_payload(cached)
 
         if not self.live_olostep:
             raise KeyError(
@@ -418,7 +443,7 @@ class OlostepClient:
             "cached": False,
         }
         self._write_cache(cache_key, "web_search", params, payload)
-        return payload
+        return _sanitize_search_payload(payload)
 
     def web_scrape(self, url: str, max_age: int = 0, max_chars: int = 4000) -> dict[str, Any]:
         """Scrape a URL as clean markdown via Olostep (cache-first) with smart truncation.
@@ -428,6 +453,11 @@ class OlostepClient:
         boundaries, and keeps the first 1,500 chars plus keyword lines up to ``max_chars``.
         """
         del max_age  # Olostep SDK scrapes.create() does not accept max_age; ignore in cache key.
+        try:
+            max_chars = int(max_chars)
+        except (TypeError, ValueError):
+            max_chars = 4000
+        max_chars = max(0, min(20000, max_chars))
         # Static/scheme/userinfo/IP checks always apply; DNS fail-closed applies on live fetches.
         static_err = validate_public_url(url, fail_closed_dns=False)
         if static_err is not None:

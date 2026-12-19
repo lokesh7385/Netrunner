@@ -1127,16 +1127,20 @@ def test_batch2_web_research_rejects_fabricated_shortlist_item() -> None:
                 """
                 CREATE TABLE IF NOT EXISTS olostep_cache (
                     cache_key TEXT PRIMARY KEY,
-                    tool_name TEXT NOT NULL,
-                    response_json TEXT NOT NULL
+                    operation TEXT NOT NULL,
+                    request_json TEXT NOT NULL,
+                    response_json TEXT NOT NULL,
+                    credits_consumed REAL NOT NULL DEFAULT 0.0,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now'))
                 )
                 """
             )
             self._conn.execute(
-                "INSERT INTO olostep_cache (cache_key, tool_name, response_json) VALUES (?, ?, ?)",
+                "INSERT INTO olostep_cache (cache_key, operation, request_json, response_json, credits_consumed) VALUES (?, ?, ?, ?, ?)",
                 (
                     "scrape:https://real-hall.example.com/room",
                     "web_scrape",
+                    json.dumps({"url": "https://real-hall.example.com/room"}),
                     json.dumps(
                         {
                             "url": "https://real-hall.example.com/room",
@@ -1144,6 +1148,7 @@ def test_batch2_web_research_rejects_fabricated_shortlist_item() -> None:
                             "credits_consumed": 1.0,
                         }
                     ),
+                    1.0,
                 ),
             )
             self._conn.commit()
@@ -1489,5 +1494,220 @@ def test_batch3_trial_logger_run_id_regex_and_int64_clamp(tmp_path: Path) -> Non
     loaded = logger.load_all()
     assert loaded[0]["tokens_used"] == 2**63 - 1
     assert loaded[0]["tool_calls"] == -(2**63)
+
+
+# --- Surgical regression tests (price boundaries, redaction, truncation, schema, URL host) ---
+
+
+def test_web_research_price_boundary_and_negated_features() -> None:
+    """Price 45 must not substring-match 45,000; negated features must not verify."""
+    from envs.web_research import _markdown_matches_price_and_features
+
+    positive = "Room priced at INR 45,000 with projector and WiFi included."
+    assert _markdown_matches_price_and_features(positive, 45000, ["projector", "wifi"]) is True
+    assert _markdown_matches_price_and_features(positive, 45, ["projector"]) is False
+    assert _markdown_matches_price_and_features(positive, 4500, ["projector"]) is False
+
+    assert _markdown_matches_price_and_features(
+        "INR 45,000. This room has no projector, but has WiFi.", 45000, ["projector"]
+    ) is False
+    assert _markdown_matches_price_and_features(
+        "INR 45,000, without wifi, projector included.", 45000, ["wifi", "projector"]
+    ) is False
+    assert _markdown_matches_price_and_features(
+        "INR 45,000 projector available. WiFi is not available.", 45000, ["projector", "wifi"]
+    ) is False
+    # A later positive mention still verifies despite an earlier negated one.
+    assert _markdown_matches_price_and_features(
+        "No projector in the annex. The main hall at INR 45,000 has a projector and WiFi.",
+        45000,
+        ["projector", "wifi"],
+    ) is True
+
+
+def test_web_research_lookup_cached_markdown_non_dict_guard() -> None:
+    """``response_json``/``request_json`` decoding to ``[]`` must not crash the lookup."""
+    class _FakeClient:
+        def __init__(self) -> None:
+            self._conn = init_db(":memory:")
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS olostep_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    operation TEXT NOT NULL,
+                    request_json TEXT NOT NULL,
+                    response_json TEXT NOT NULL,
+                    credits_consumed REAL NOT NULL DEFAULT 0.0,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+                )
+                """
+            )
+            self._conn.execute(
+                "INSERT INTO olostep_cache (cache_key, operation, request_json, response_json) VALUES (?, ?, ?, ?)",
+                ("bad1", "web_scrape", "[]", "[]"),
+            )
+            self._conn.execute(
+                "INSERT INTO olostep_cache (cache_key, operation, request_json, response_json) VALUES (?, ?, ?, ?)",
+                (
+                    "bad2",
+                    "web_scrape",
+                    json.dumps({"url": "https://93.184.216.34/room"}),
+                    "[]",
+                ),
+            )
+            self._conn.commit()
+
+    env = WebResearchEnv(olostep_client=_FakeClient())
+    assert env._lookup_cached_markdown("https://93.184.216.34/room") is None
+
+
+def test_middleware_redacts_secrets_in_idempotency_storage() -> None:
+    """Args/responses persisted to idempotency_keys contain no raw secrets."""
+    conn = init_db(":memory:")
+    mw = ToolMiddleware(conn=conn, run_id="redact-check", retry_limit=2)
+    api_key = "sk-" + "A" * 24
+    bearer = "Bearer " + "B" * 24
+    result = mw.execute(
+        "pay_vendor",
+        {"order_id": "ORD-9", "note": f"key={api_key}"},
+        lambda name, args: {"status": "ok", "detail": bearer},
+        mutating=True,
+    )
+    assert result["status"] == "ok"
+    row = conn.execute("SELECT args_json, response_json FROM idempotency_keys").fetchone()
+    assert row is not None
+    assert api_key not in (row["args_json"] or "")
+    assert "B" * 24 not in (row["response_json"] or "")
+    assert "[REDACTED_KEY]" in (row["args_json"] or "")
+    conn.close()
+
+
+def test_middleware_truncates_tool_exception_messages() -> None:
+    """Oversized exception text is capped via _truncate_tool_output on both paths."""
+    conn = init_db(":memory:")
+    mw = ToolMiddleware(conn=conn, run_id="trunc-check", retry_limit=2)
+
+    def _boom(name: str, args: dict[str, Any]) -> Any:
+        raise RuntimeError("x" * 30000)
+
+    mut = mw.execute("pay_vendor", {"order_id": "O1"}, _boom, mutating=True)
+    assert mut["error"] == "TOOL_EXCEPTION"
+    assert mut.get("truncated") is True
+    assert len(json.dumps(mut)) < 9000
+
+    read = mw.execute("read_big", {}, _boom, mutating=False)
+    assert read["error"] == "TOOL_EXCEPTION"
+    assert read.get("truncated") is True
+    assert len(json.dumps(read)) < 9000
+    conn.close()
+
+
+def test_middleware_rejects_mutating_reconcile_tool() -> None:
+    """register_reconciliation_source must refuse a mutating read/reconcile tool."""
+    conn = init_db(":memory:")
+    mw = ToolMiddleware(conn=conn, run_id="reconcile-check", retry_limit=2)
+    with pytest.raises(ValueError):
+        mw.register_reconciliation_source("approve_vendor", "notify_procurement", "notifications")
+    with pytest.raises(ValueError):
+        mw.register_reconciliation_source("write_op", "book_hall", "bookings")
+    # Legitimate read-tool registration still works.
+    mw.register_reconciliation_source("approve_vendor", "check_notifications", "notifications")
+    conn.close()
+
+
+def test_config_rejects_empty_host_base_url() -> None:
+    """``https:///path`` (empty netloc) is rejected; a normal https URL is accepted."""
+    from pydantic import ValidationError
+
+    from core.config import Settings
+
+    with pytest.raises(ValidationError):
+        Settings(
+            model="m",
+            max_steps=5,
+            retry_limit=2,
+            db_path=":memory:",
+            llm_base_url="https:///path",
+        )
+    ok = Settings(
+        model="m",
+        max_steps=5,
+        retry_limit=2,
+        db_path=":memory:",
+        llm_base_url="https://example.com/v1",
+    )
+    assert ok.llm_base_url == "https://example.com/v1"
+
+
+def test_validate_against_schema_minlength_pattern_items_nested() -> None:
+    """Schema validation covers minLength, pattern, array items, and nested objects."""
+    from core.middleware import _validate_against_schema
+
+    schema = {
+        "type": "object",
+        "required": ["name"],
+        "properties": {
+            "name": {"type": "string", "minLength": 3, "pattern": "^[A-Z]"},
+            "tags": {"type": "array", "items": {"type": "integer", "minimum": 0}},
+            "addr": {
+                "type": "object",
+                "required": ["zip"],
+                "properties": {"zip": {"type": "string", "pattern": "^\\d{5}$"}},
+            },
+        },
+    }
+    assert _validate_against_schema({"name": "Abc", "tags": [1, 2], "addr": {"zip": "12345"}}, schema) is None
+    assert _validate_against_schema({"name": "Ab"}, schema) is not None  # minLength
+    assert _validate_against_schema({"name": "abc"}, schema) is not None  # pattern
+    assert _validate_against_schema({"name": "Abc", "tags": [1, -1]}, schema) is not None  # items minimum
+    assert _validate_against_schema({"name": "Abc", "tags": ["x"]}, schema) is not None  # items type
+    assert _validate_against_schema({"name": "Abc", "addr": {}}, schema) is not None  # nested required
+    assert _validate_against_schema({"name": "Abc", "addr": {"zip": "12"}}, schema) is not None  # nested pattern
+
+
+def test_olostep_web_search_wraps_untrusted_and_scrape_caps_max_chars() -> None:
+    """Search link text is Cf-stripped + untrusted-wrapped; scrape max_chars capped at 20000."""
+    from core.olostep_client import OlostepClient
+
+    settings = load_settings()
+
+    class _FakeSearchResult:
+        links = [
+            SimpleNamespace(
+                url="https://93.184.216.34/hall",
+                title="Grand Hall\u200b INR 100",
+                description="Nice hall\u202e room",
+            )
+        ]
+        credits_consumed = 1.0
+
+    class _FakeScrapeResult:
+        markdown_content = "Price INR 100 projector wifi " + ("noise " * 8000)
+        credits_consumed = 1.0
+
+    class _FakeSDK:
+        class searches:
+            @staticmethod
+            def create(query: str, limit: int = 5) -> Any:
+                return _FakeSearchResult()
+
+        class scrapes:
+            @staticmethod
+            def create(url_to_scrape: str, formats: list[str]) -> Any:
+                return _FakeScrapeResult()
+
+    client = OlostepClient(
+        settings=settings, live_olostep=True, cache_conn=init_db(":memory:"), client=_FakeSDK()
+    )
+    searched = client.web_search("hall\u200b query")
+    serialized = json.dumps(searched)
+    assert "\u200b" not in serialized and "\u202e" not in serialized
+    assert "<<<UNTRUSTED_WEB_DATA:" in serialized
+    assert "<<<END_UNTRUSTED_WEB_DATA:" in serialized
+    assert searched["links"][0]["url"] == "https://93.184.216.34/hall"
+
+    scraped = client.web_scrape("https://93.184.216.34/hall", max_chars=10**9)
+    assert len(scraped["markdown"]) <= 20100
+    assert "<<<UNTRUSTED_WEB_DATA:" in scraped["markdown"]
 
 

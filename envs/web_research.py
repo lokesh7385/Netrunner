@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import math
+import re
 import socket
 import sqlite3
 from pathlib import Path
@@ -56,6 +57,65 @@ def _canonicalize_url(raw_url: str) -> str:
     return urlunparse((scheme, netloc, path, parsed.params, parsed.query, ""))
 
 
+_NEGATION_WORDS = (
+    "no",
+    "not",
+    "without",
+    "never",
+    "non",
+    "lacks",
+    "lack",
+    "missing",
+    "absent",
+    "unavailable",
+    "n't",
+)
+
+
+def _price_in_markdown(low: str, price_inr: int) -> bool:
+    """True if the exact price (plain or comma-grouped) appears with numeric boundaries.
+
+    Boundaries prevent a short price such as ``45`` from matching inside
+    ``45,000`` (or ``145000``): the candidate must not be preceded by a digit,
+    comma, or dot, and must not be followed by a digit or a comma/dot+digit.
+    """
+    for candidate in {str(price_inr), f"{price_inr:,}"}:
+        pattern = r"(?<![\d.,])" + re.escape(candidate) + r"(?!\d)(?![.,]\d)"
+        if re.search(pattern, low):
+            return True
+    return False
+
+
+def _feature_present(low: str, feat: str) -> bool:
+    """True if ``feat`` appears in ``low`` and at least one mention is not negated."""
+    if feat in {"wifi", "wi-fi"}:
+        pattern = r"wi-?fi"
+    else:
+        pattern = re.escape(feat)
+    for match in re.finditer(pattern, low):
+        # Clause containing this mention (bounded by sentence/line separators).
+        clause_start = max(
+            low.rfind(".", 0, match.start()),
+            low.rfind("\n", 0, match.start()),
+            low.rfind(";", 0, match.start()),
+            low.rfind(",", 0, match.start()),
+        )
+        before = low[clause_start + 1 : match.start()]
+        if any(
+            re.search(rf"\b{re.escape(word)}\b", before[-40:]) for word in _NEGATION_WORDS
+        ):
+            continue
+        after = low[match.end() : match.end() + 30]
+        if re.search(r"^\s+(?:is\s+|are\s+)?(?:not|never|n't)\b", after):
+            continue
+        if re.search(r"\b(?:not|never)\s+(?:available|provided|included|offered)\b", after):
+            continue
+        if re.search(r"^\s+unavailable\b", after):
+            continue
+        return True
+    return False
+
+
 def _markdown_matches_price_and_features(
     markdown: str, price_inr: int, features: list[str]
 ) -> bool:
@@ -63,18 +123,13 @@ def _markdown_matches_price_and_features(
     if not markdown:
         return False
     low = markdown.lower()
-    plain_price = str(price_inr)
-    comma_price = f"{price_inr:,}"
-    if plain_price not in low and comma_price not in low:
+    if not _price_in_markdown(low, int(price_inr)):
         return False
     for feat in features:
         f = str(feat).strip().lower()
         if not f:
             continue
-        if f in {"wifi", "wi-fi"}:
-            if "wifi" not in low and "wi-fi" not in low:
-                return False
-        elif f not in low:
+        if not _feature_present(low, f):
             return False
     return True
 
@@ -245,10 +300,14 @@ class WebResearchEnv(BaseEnv):
                 for row in rows:
                     try:
                         req = json.loads(row["request_json"])
+                        if not isinstance(req, dict):
+                            continue
                         if _canonicalize_url(str(req.get("url", ""))) == canon:
                             resp = json.loads(row["response_json"])
+                            if not isinstance(resp, dict):
+                                continue
                             return str(resp.get("markdown", ""))
-                    except (TypeError, ValueError, KeyError):
+                    except (TypeError, ValueError, KeyError, AttributeError):
                         continue
             except sqlite3.Error:
                 pass
