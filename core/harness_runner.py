@@ -186,6 +186,14 @@ class HarnessRunner:
             "Call tools carefully to satisfy the active goal and constraints.\n"
             "If a mutating tool returns TIMEOUT_GATEWAY_504 or RECONCILE_REQUIRED, call a "
             "read-only tool to verify actual state before retrying.\n"
+            "If a tool returns a transient error (e.g. INTERNAL_500), retry the exact same "
+            "call with identical arguments rather than inventing a new call; retry budgets "
+            "count consecutive failures, so do not vary the call. Once you have retrieved "
+            "valid evidence or results that satisfy the goal, proceed to the required "
+            "write action instead of repeating read-only calls.\n"
+            "If a search result snippet already indicates a required value or attribute, "
+            "inspect/scrape that URL next instead of issuing another search. Do not run "
+            "more than 2 searches before scraping your best candidate URLs.\n"
             "When you believe all requirements are satisfied, reply without calling tools.\n\n"
             f"{ledger.render_pinned_context()}"
         )
@@ -411,6 +419,10 @@ class HarnessRunner:
                                 ],
                                 "duplicate_actions": 0,
                             }
+
+                    # A successful call clears scattered transient failures for this tool.
+                    if result.get("status") != "error":
+                        verifier.record_success(tc.name)
 
                     # Update ledger based on outcome.
                     if result.get("outcome") == STATUS_UNKNOWN_OUTCOME and idem_key:

@@ -1,106 +1,92 @@
-# AI-02: Harness
+# AI-02: Reliable Agentic Harness
 
-A minimal, task-agnostic Python execution harness designed to help LLM agents reliably complete unfamiliar multi-step tasks under faults (timeouts after write, ambiguous tool responses, random HTTP 500s, and mid-run goal changes).
+A minimal, task-agnostic Python execution harness that lets LLM agents reliably complete unfamiliar multi-step tasks **under faults**: timeouts after write, ambiguous tool responses, random HTTP 500s, and mid-run goal changes.
 
-> **Status: Core Harness, 5 Environments, Benchmark Suite & Streamlit UI Implemented.** Includes `Ledger`, `ToolMiddleware` (idempotency + scoped reconciliation), `Verifier` (budget, retry, and ambiguity gates), `BaselineRunner` vs. `HarnessRunner`, deterministic `FaultInjector`, 5 SQLite environments (`event_coordinator`, `order_refund`, `ticket_triage`, `unseen_vendor_check`, `web_research` with Olostep caching), `eval/test_benchmark.py`, and the 2-column Streamlit dashboard (`ui/app.py`).
+The same chaos-injected tasks are run through a raw **Baseline** loop and through the **Harness** loop. The harness adds four general mechanisms — nothing task-specific lives in `core/`:
 
-![AI-02: Harness Architecture Banner](docs/screenshots/architecture-banner.jpg)
+- **Idempotency Middleware + Ambiguity Reconciliation** — mutating calls are deduplicated by idempotency key; a call with an unknown outcome after a timeout is never blindly re-executed, it is reconciled against read-only state first.
+- **Pinned Goal Ledger** — the active goal and constraints are pinned outside the conversation; mid-run goal changes update the ledger atomically and survive context trimming (rolling summaries preserve earlier steps).
+- **Verify-Before-Done gate** — the agent may only finish when budgets (steps/tokens/retries) are respected, no ambiguities are unresolved, and live environment state passes verification. Retry budgets count *consecutive* failures (a successful call resets the counter).
+- **Cached, Smart-Truncated Olostep Client** — web search/scrape responses are cached in SQLite (cache-first even when live, so retries never re-bill). The full raw markdown is stored, but the LLM receives at most 4,000 chars: the first 1,500 plus keyword lines (price/currency and feature terms, round-robin across classes, image/link boilerplate skipped), which prevents TPM blowups.
 
-## Quickstart
+## Tasks
 
-1. **Create a virtual environment and install dependencies**
-   ```bash
-   python3 -m venv .venv
-   source .venv/bin/activate
-   pip install -r requirements.txt
-   ```
+4 core tasks plus 1 unseen generalization task, all implementing the `BaseEnv` interface in `envs/base.py`:
 
-2. **Configure credentials**
-   ```bash
-   cp .env.example .env
-   ```
-   Edit `.env` and set `LLM_API_KEY` (plus optional `LLM_BASE_URL` for OpenRouter or another OpenAI-compatible endpoint, optional `MODEL_NAME` to override `model` in `config.yaml`, and optional `OLOSTEP_API_KEY` to enable live Olostep scraping in `smoke_test.py`).
+| Task | Domain |
+| --- | --- |
+| `event_coordinator` | Book halls/events, invite speakers, manage budgets |
+| `order_refund` | Resolve a damaged order (refund vs. replacement exactly-once) |
+| `ticket_triage` | Triage, assign, escalate and close support tickets |
+| `web_research` | Live web research via Olostep → verified shortlist (SQLite) |
+| `unseen_vendor_check` | Unseen generalization task (vendor approval under a contract cap) |
 
-3. **Run the smoke test**
-   ```bash
-   python3 smoke_test.py
-   ```
-   Calls `LLMClient` with one dummy tool (`ping_service`) using the locked settings from `config.yaml` and prints the parsed JSON tool call plus token usage.
+## Final Benchmark Scoreboard
 
-## Locked Experiment Settings (`config.yaml`)
+Locked settings: `MODEL_NAME=gemini-3.5-flash-lite`, `temperature=0`, `seed=42`, `timeout_after_write=1.0`, `random_500=0.2`, `stale_read=True`, `mid_run_goal_change=True`.
 
-Baseline and Harness runs share the exact same configuration loaded into a Pydantic `Settings` model (`core/config.py`):
+| Runner | Completion % | Duplicate Actions | Goal-Change Adaptation % | Tokens Used | Olostep Credits |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline (4/4) | 0.0% | 7 | 0.0% | 84,672 | 45.00 |
+| Harness (4/4) | 100.0% | 0 | 100.0% | 292,229 | 137.00 |
 
-| Key | Value | Purpose |
-| --- | --- | --- |
-| `model` | `gpt-4o-mini` | Default model (overridden by non-empty `MODEL_NAME` in `.env`) |
-| `temperature` | `0` | Locked deterministic sampling |
-| `max_steps` | `25` | Hard step limit per episode |
-| `retry_limit` | `3` | Retry cap for transient failures |
-| `db_path` | `harness.db` | Local SQLite database path |
-| `live_olostep` | `true` | Set `false` to replay cached Olostep responses without spending credits |
+## Setup & Run
 
-## Benchmark & UI Commands
+```bash
+pip install -r requirements.txt
+cp .env.example .env   # then set LLM_API_KEY (and OLOSTEP_API_KEY for live web_research)
+```
 
-- **Exact benchmark run command** (currently skipped placeholder for Step 5):
-  ```bash
-  pytest eval/test_benchmark.py -v
-  ```
-- **Side-by-side comparison UI** (placeholder for Step 6):
-  ```bash
-  streamlit run ui/app.py
-  ```
+```bash
+# Unit tests
+pytest -v test_envs.py test_harness.py
 
-## Architecture / Floorplan
+# Full Baseline vs. Harness benchmark (prints the Markdown scoreboard above)
+pytest -v eval/test_benchmark.py
 
-`core/` is **100% task-agnostic** — no domain or event-booking logic lives inside it. Every task implements the abstract `BaseEnv` interface in `envs/base.py`.
+# Re-run only the live web_research comparison
+LIVE_OLOSTEP=1 pytest -v -s -k "web_research" eval/test_benchmark.py
 
-### Subsystems & Modules
+# Side-by-side dashboard (Baseline vs. Harness traces from eval/logs/)
+streamlit run ui/app.py
+```
 
-- **Configuration & Persistence (`core/config.py`, `core/db.py`)**: Merges locked `config.yaml` parameters with `.env` credentials into a validated Pydantic model and initializes three SQLite tables: `idempotency_keys`, `action_log`, and `ledger`.
-- **LLM & Web Wrappers (`core/llm_client.py`, `core/olostep_client.py`)**: Thin OpenAI-compatible client (supports OpenRouter via `LLM_BASE_URL`) returning normalized tool calls (`ParsedToolCall`) and `TokenUsage`, plus an Olostep wrapper (`web_search`, `web_scrape`) with SQLite response caching (`olostep_cache`) and `credits_consumed` tracking.
-- **Safety & Execution Loops (`core/ledger.py`, `core/middleware.py`, `core/verifier.py`, `core/baseline_runner.py`, `core/harness_runner.py`)**: Stubs for the Pinned State & Goal Ledger, deterministic idempotency and reconcile-on-ambiguity middleware, verify-before-done gate, and Raw Baseline vs. Harness runners.
-- **Task Environments (`envs/`)**: Working `BaseEnv`, `ToolSpec`, `FaultConfig`, and `GoalChangeEvent` contract (`envs/base.py`), plus stubs for `FaultInjector`, `EventCoordinatorEnv`, `OrderRefundEnv`, `TicketTriageEnv`, and `WebResearchEnv`.
-- **Evaluation (`eval/`)**: `TraceLogger` scoreboard schema (`tokens_used`, `duplicate_actions`, `olostep_credits_used`, `total_calls`, `passed`) and placeholder `pytest` benchmark suite.
-- **UI (`ui/app.py`)**: Placeholder 2-column Streamlit app comparing Raw Baseline vs. Harness traces.
-- **External Services**: OpenAI-compatible LLM provider API (via `openai` SDK), Olostep web search/scrape API (via `olostep` SDK), and local SQLite file (`harness.db`).
+> Live credentials are read from `.env` only and are never committed (`.env` is git-ignored).
 
-### Architecture Diagram
+## Architecture
+
+`core/` is 100% task-agnostic; every task implements `BaseEnv` (`execute_tool`, `get_tools`, `get_initial_goal`, `get_goal_update`, `verify_state`).
+
+- **Config & persistence** (`core/config.py`, `core/db.py`) — locked `config.yaml` merged with `.env` into a validated Pydantic `Settings`; SQLite tables for idempotency keys, the action log, and the ledger.
+- **Runners** (`core/baseline_runner.py`, `core/harness_runner.py`) — raw LLM↔tool loop vs. the protected loop (middleware + ledger + verifier, context compaction with rolling summaries).
+- **Guards** (`core/middleware.py`, `core/ledger.py`, `core/verifier.py`) — idempotency/reconciliation, pinned goal state, budget + verify-before-done gates.
+- **Clients** (`core/llm_client.py`, `core/olostep_client.py`) — OpenAI-compatible LLM client (multi-key rotation, transient-error backoff) and the cached/smart-truncating Olostep wrapper.
+- **Environments** (`envs/`) — the 5 SQLite tasks above plus a deterministic `FaultInjector` (seeded `random_500`, `timeout_after_write`, `stale_read`, `mid_run_goal_change`).
+- **Evaluation & UI** (`eval/logger.py`, `eval/test_benchmark.py`, `ui/app.py`) — structured trial logging to `eval/logs/trials.jsonl`, the parametrized benchmark that prints the scoreboard, and a Streamlit dashboard comparing Baseline vs. Harness traces.
 
 ```mermaid
 flowchart LR
-    Smoke["smoke_test.py"] --> Config["core/config.py\n(config.yaml + .env)"]
-    Smoke --> LLM["core/llm_client.py"]
-    Smoke --> EnvBase["envs/base.py\n(ToolSpec / FaultConfig)"]
-
-    subgraph Core["core/ (100% Task-Agnostic)"]
-        Config
-        DB["core/db.py\n(SQLite: idempotency_keys, action_log, ledger)"]
-        LLM
-        Ledger["core/ledger.py (stub)"]
-        MW["core/middleware.py (stub)"]
-        Verifier["core/verifier.py (stub)"]
-        Runners["baseline_runner / harness_runner (stubs)"]
+    subgraph Core["core/ (task-agnostic)"]
+        Config["config.py\nconfig.yaml + .env"]
+        DB[("SQLite\nledger / idempotency / action_log")]
+        MW["middleware.py\nidempotency + reconciliation"]
+        Ledger["ledger.py\npinned goal state"]
+        Verifier["verifier.py\nbudget + verify-before-done"]
+        HR["harness_runner.py"]
+        BR["baseline_runner.py"]
+        LLM["llm_client.py"]
+        OLO["olostep_client.py\ncache + smart truncation"]
     end
-
-    subgraph Envs["envs/"]
-        EnvBase
-        Fault["fault_injector.py (stub)"]
-        Tasks["event_coordinator / order_refund / ticket_triage (stubs)"]
+    subgraph Envs["envs/ (BaseEnv)"]
+        Fault["fault_injector.py\nchaos faults"]
+        Tasks["event_coordinator · order_refund · ticket_triage\nweb_research · unseen_vendor_check"]
     end
-
-    LLM --> Provider[("LLM Provider API\n(OpenAI / OpenRouter)")]
-    DB --> SQLite[("Local SQLite\nharness.db")]
-    Eval["eval/\nlogger & test_benchmark (stubs)"] --> SQLite
-    UI["ui/app.py\nStreamlit (stub)"] --> Eval
+    HR --> MW & Ledger & Verifier
+    HR --> LLM
+    BR --> LLM
+    Tasks --> Fault --> HR & BR
+    Tasks --> OLO --> Olostep[("Olostep API")]
+    LLM --> Provider[("LLM provider API")]
+    MW & Ledger --> DB
+    Eval["eval/ benchmark + logger"] --> UI["ui/app.py dashboard"]
 ```
-
-### Interactive Floorplan Map
-
-This repository includes an interactive codebase map generated with Floorplan (ignored by git via `floorplan/.gitignore` by default):
-
-- Open `floorplan/index.html` in a browser to explore modules, file descriptions, dependencies, and the guided **Smoke test tool call** flow.
-- To rebuild after code changes:
-  ```bash
-  node ~/.gemini/config/plugins/floorplan/skills/floorplan/scripts/refresh.mjs .
-  ```

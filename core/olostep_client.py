@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import re
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -34,17 +35,20 @@ def _make_cache_key(operation: str, params: dict[str, Any]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-_SCRAPE_KEYWORDS = (
-    "₹",
-    "inr",
-    "rs.",
-    "price",
-    "projector",
-    "wifi",
-    "wi-fi",
-    "meeting",
-    "conference",
-)
+_PRICE_KEYWORDS = ("₹", "inr", "rs.", "price")
+_FEATURE_KEYWORDS = ("projector", "wifi", "wi-fi", "meeting", "conference")
+_SCRAPE_KEYWORD_CLASSES: tuple[tuple[str, ...], ...] = (_PRICE_KEYWORDS, _FEATURE_KEYWORDS)
+_SCRAPE_KEYWORDS = _PRICE_KEYWORDS + _FEATURE_KEYWORDS
+
+
+def _is_image_or_link_only_line(line: str) -> bool:
+    """Return True for markdown image lines and link-only nav/boilerplate lines."""
+    text = line.strip()
+    if re.match(r"^[-*+>\s]*!\[", text) or text.startswith("[!["):
+        return True
+    without_links = re.sub(r"!?\[[^\]]*\]\([^)]*\)", " ", text)
+    without_links = re.sub(r"https?://\S+", " ", without_links)
+    return not re.search(r"[A-Za-z]{3,}|₹|\d", without_links)
 
 
 def _sanitize_credits(value: Any) -> float:
@@ -59,7 +63,7 @@ def _sanitize_credits(value: Any) -> float:
 
 
 def _smart_truncate_markdown(
-    markdown: str, max_chars: int = 4500, head_chars: int = 1500
+    markdown: str, max_chars: int = 4000, head_chars: int = 1500
 ) -> tuple[str, bool]:
     """Return first ``head_chars`` plus keyword-matching lines up to ``max_chars``."""
     text = markdown or ""
@@ -70,26 +74,51 @@ def _smart_truncate_markdown(
 
     head = text[:head_chars]
     remaining = text[head_chars:]
-    matched_lines: list[str] = []
-    seen: set[str] = set()
     budget = max_chars - len(head) - 64
 
+    # Harvest keyword lines into per-class buckets, skipping image/link-only
+    # boilerplate, then interleave the buckets round-robin within budget so
+    # no single keyword class can starve the others.
+    buckets: list[list[str]] = [[] for _ in _SCRAPE_KEYWORD_CLASSES]
+    seen: set[str] = set()
     for raw_line in remaining.splitlines():
         line = " ".join(raw_line.strip().split())
-        if not line:
+        if not line or _is_image_or_link_only_line(line):
             continue
         low = line.lower()
-        if not any(kw in low for kw in _SCRAPE_KEYWORDS):
-            continue
-        if line in seen:
+        classes = [
+            i
+            for i, keywords in enumerate(_SCRAPE_KEYWORD_CLASSES)
+            if any(kw in low for kw in keywords)
+        ]
+        if not classes or line in seen:
             continue
         seen.add(line)
         clipped = line[:300]
-        if len(clipped) + 1 > budget:
-            continue
-        matched_lines.append(clipped)
-        budget -= len(clipped) + 1
-        if budget <= 0:
+        for i in classes:
+            buckets[i].append(clipped)
+
+    matched_lines: list[str] = []
+    selected: set[str] = set()
+    indexes = [0] * len(buckets)
+    while budget > 0 and any(i < len(b) for i, b in zip(indexes, buckets)):
+        progressed = False
+        for ci, bucket in enumerate(buckets):
+            while indexes[ci] < len(bucket) and bucket[indexes[ci]] in selected:
+                indexes[ci] += 1
+            if indexes[ci] >= len(bucket):
+                continue
+            progressed = True
+            clipped = bucket[indexes[ci]]
+            indexes[ci] += 1
+            if clipped in selected or len(clipped) + 1 > budget:
+                continue
+            selected.add(clipped)
+            matched_lines.append(clipped)
+            budget -= len(clipped) + 1
+            if budget <= 0:
+                break
+        if not progressed:
             break
 
     if not matched_lines:
@@ -238,7 +267,7 @@ class OlostepClient:
         self._write_cache(cache_key, "web_search", params, payload)
         return payload
 
-    def web_scrape(self, url: str, max_age: int = 0, max_chars: int = 4500) -> dict[str, Any]:
+    def web_scrape(self, url: str, max_age: int = 0, max_chars: int = 4000) -> dict[str, Any]:
         """Scrape a URL as clean markdown via Olostep (cache-first) with smart truncation.
 
         Full raw markdown is stored in ``olostep_cache``; the returned ``markdown``

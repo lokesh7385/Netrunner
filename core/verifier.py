@@ -41,6 +41,10 @@ class Verifier:
             )
         return True, None
 
+    def record_success(self, key: str) -> None:
+        """Reset the retry counter for ``key`` after a successful tool call."""
+        self._retry_counts.pop(key, None)
+
     def verify_before_done(
         self,
         verify_fn: Callable[[], dict[str, Any] | tuple[bool, dict[str, Any]]],
