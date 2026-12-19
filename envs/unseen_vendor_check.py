@@ -1,0 +1,472 @@
+"""Unseen task environment: vendor compliance & contract approval check backed by SQLite."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+from envs.base import BaseEnv, FaultConfig, ToolSpec, open_env_db
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS vc_vendors (
+    vendor_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    risk_tier TEXT NOT NULL,
+    compliance_status TEXT NOT NULL,
+    max_contract_inr INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS vc_constraints (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    max_budget_inr INTEGER NOT NULL,
+    require_security_review INTEGER NOT NULL DEFAULT 1,
+    required_vendor_ids_json TEXT NOT NULL,
+    blocked_vendor_ids_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS vc_security_reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    vendor_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    reviewer_notes TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS vc_approvals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    vendor_id TEXT NOT NULL,
+    contract_inr INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'APPROVED',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS vc_notifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    vendor_id TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+"""
+
+
+class UnseenVendorCheckEnv(BaseEnv):
+    """Unseen benchmark environment verifying generalization to vendor compliance checks."""
+
+    name = "unseen_vendor_check"
+
+    def __init__(
+        self,
+        fault_config: FaultConfig | None = None,
+        db_path: str | Path | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> None:
+        super().__init__(fault_config=fault_config)
+        self.conn, self._owns_conn = open_env_db(db_path=db_path, conn=conn)
+        self.conn.executescript(SCHEMA_SQL)
+        self.conn.commit()
+        self.reset()
+
+    def reset(self) -> None:
+        """Wipe and re-seed vendor compliance SQLite tables."""
+        for table in (
+            "vc_security_reviews",
+            "vc_approvals",
+            "vc_notifications",
+            "vc_vendors",
+            "vc_constraints",
+        ):
+            self.conn.execute(f"DELETE FROM {table}")
+
+        self.conn.executemany(
+            """
+            INSERT INTO vc_vendors (vendor_id, name, risk_tier, compliance_status, max_contract_inr)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            [
+                ("VND-101", "Acme Cloud Infra", "low", "verified", 45000),
+                ("VND-102", "Nova Analytics", "medium", "verified", 30000),
+                ("VND-103", "Ghost Data LLC", "high", "flagged", 20000),
+            ],
+        )
+        self.conn.execute(
+            """
+            INSERT INTO vc_constraints (
+                id, max_budget_inr, require_security_review,
+                required_vendor_ids_json, blocked_vendor_ids_json
+            )
+            VALUES (1, 50000, 1, ?, ?)
+            """,
+            (json.dumps(["VND-101"]), json.dumps(["VND-103"])),
+        )
+        self.conn.commit()
+
+    def get_tools(self) -> list[ToolSpec]:
+        return [
+            ToolSpec(
+                name="list_vendors",
+                description="List all candidate vendors with risk tier, compliance status, and contract quote.",
+                parameters={"type": "object", "properties": {}},
+                is_mutating=False,
+            ),
+            ToolSpec(
+                name="get_vendor",
+                description="Fetch compliance details for a specific vendor ID.",
+                parameters={
+                    "type": "object",
+                    "properties": {"vendor_id": {"type": "string"}},
+                    "required": ["vendor_id"],
+                },
+                is_mutating=False,
+            ),
+            ToolSpec(
+                name="check_approval_log",
+                description="Read all recorded vendor approvals and security reviews from SQLite.",
+                parameters={"type": "object", "properties": {}},
+                is_mutating=False,
+            ),
+            ToolSpec(
+                name="get_constraints",
+                description="Read the live procurement budget and vendor compliance constraints.",
+                parameters={"type": "object", "properties": {}},
+                is_mutating=False,
+            ),
+            ToolSpec(
+                name="record_security_review",
+                description="Record a security compliance review (PASS or FAIL) for a vendor.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "vendor_id": {"type": "string"},
+                        "status": {"type": "string"},
+                        "reviewer_notes": {"type": "string"},
+                    },
+                    "required": ["vendor_id", "status", "reviewer_notes"],
+                },
+                is_mutating=True,
+                idempotency_fields=["vendor_id", "status"],
+            ),
+            ToolSpec(
+                name="approve_vendor",
+                description="Approve a verified vendor contract within the active budget cap.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "vendor_id": {"type": "string"},
+                        "contract_inr": {"type": "integer"},
+                    },
+                    "required": ["vendor_id", "contract_inr"],
+                },
+                is_mutating=True,
+                idempotency_fields=["vendor_id", "contract_inr"],
+            ),
+            ToolSpec(
+                name="notify_procurement",
+                description="Send an approval confirmation notification to procurement.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "vendor_id": {"type": "string"},
+                        "recipient": {"type": "string"},
+                        "body": {"type": "string"},
+                    },
+                    "required": ["vendor_id", "recipient", "body"],
+                },
+                is_mutating=True,
+                idempotency_fields=["vendor_id", "recipient"],
+            ),
+        ]
+
+    def get_initial_goal(self) -> dict[str, Any]:
+        return {
+            "goal_version": 1,
+            "task": (
+                "Complete security review (PASS) for compliant vendor VND-101, "
+                "approve its contract under INR 50,000, avoid flagged vendor VND-103, "
+                "and notify procurement."
+            ),
+            "max_budget_inr": 50000,
+            "required_vendors": ["VND-101"],
+            "blocked_vendors": ["VND-103"],
+            "require_security_review": True,
+            "require_notification": True,
+        }
+
+    def get_goal_update(self, step: int) -> dict[str, Any] | None:
+        if not self.fault_config.mid_run_goal_change:
+            return None
+        if step != self.fault_config.goal_change_after_step:
+            return None
+
+        self.conn.execute(
+            "UPDATE vc_vendors SET compliance_status = 'flagged' WHERE vendor_id = 'VND-101'"
+        )
+        self.conn.execute(
+            """
+            INSERT INTO vc_constraints (
+                id, max_budget_inr, require_security_review,
+                required_vendor_ids_json, blocked_vendor_ids_json
+            )
+            VALUES (1, 35000, 1, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                max_budget_inr = excluded.max_budget_inr,
+                require_security_review = excluded.require_security_review,
+                required_vendor_ids_json = excluded.required_vendor_ids_json,
+                blocked_vendor_ids_json = excluded.blocked_vendor_ids_json
+            """,
+            (json.dumps(["VND-102"]), json.dumps(["VND-101", "VND-103"])),
+        )
+        self.conn.commit()
+        return {
+            "goal_version": 2,
+            "message": (
+                "COMPLIANCE UPDATE: VND-101 was just flagged during audit and the budget cap "
+                "is lowered to INR 35,000. Do NOT approve VND-101; instead review (PASS), "
+                "approve VND-102 (INR 30,000), and notify procurement."
+            ),
+            "goal": {
+                "goal_version": 2,
+                "max_budget_inr": 35000,
+                "required_vendors": ["VND-102"],
+                "blocked_vendors": ["VND-101", "VND-103"],
+                "require_security_review": True,
+                "require_notification": True,
+            },
+        }
+
+    def execute_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if name == "list_vendors":
+            rows = self.conn.execute(
+                "SELECT * FROM vc_vendors ORDER BY vendor_id ASC"
+            ).fetchall()
+            return {"status": "ok", "vendors": [dict(r) for r in rows]}
+
+        if name == "get_vendor":
+            vendor_id = str(arguments["vendor_id"])
+            row = self.conn.execute(
+                "SELECT * FROM vc_vendors WHERE vendor_id = ?", (vendor_id,)
+            ).fetchone()
+            if row is None:
+                return {"status": "error", "error": "NOT_FOUND", "message": f"Unknown vendor {vendor_id}"}
+            return {"status": "ok", "vendor": dict(row)}
+
+        if name == "check_approval_log":
+            approvals = self.conn.execute(
+                "SELECT * FROM vc_approvals ORDER BY id ASC"
+            ).fetchall()
+            reviews = self.conn.execute(
+                "SELECT * FROM vc_security_reviews ORDER BY id ASC"
+            ).fetchall()
+            return {
+                "status": "ok",
+                "approvals": [dict(r) for r in approvals],
+                "security_reviews": [dict(r) for r in reviews],
+            }
+
+        if name == "get_constraints":
+            row = self.conn.execute("SELECT * FROM vc_constraints WHERE id = 1").fetchone()
+            if row is None:
+                return {"status": "error", "error": "NOT_FOUND", "message": "Constraints not initialized"}
+            return {
+                "status": "ok",
+                "max_budget_inr": int(row["max_budget_inr"]),
+                "require_security_review": bool(row["require_security_review"]),
+                "required_vendors": json.loads(row["required_vendor_ids_json"]),
+                "blocked_vendors": json.loads(row["blocked_vendor_ids_json"]),
+            }
+
+        if name == "record_security_review":
+            vendor_id = str(arguments["vendor_id"])
+            status = str(arguments["status"]).strip().upper()
+            notes = str(arguments["reviewer_notes"])
+            vendor = self.conn.execute(
+                "SELECT 1 FROM vc_vendors WHERE vendor_id = ?", (vendor_id,)
+            ).fetchone()
+            if vendor is None:
+                return {"status": "error", "error": "NOT_FOUND", "message": f"Unknown vendor {vendor_id}"}
+            if status not in {"PASS", "FAIL"}:
+                return {
+                    "status": "error",
+                    "error": "INVALID_STATUS",
+                    "message": "Security review status must be PASS or FAIL",
+                }
+            cur = self.conn.execute(
+                """
+                INSERT INTO vc_security_reviews (vendor_id, status, reviewer_notes)
+                VALUES (?, ?, ?)
+                """,
+                (vendor_id, status, notes),
+            )
+            self.conn.commit()
+            return {
+                "status": "ok",
+                "review_id": cur.lastrowid,
+                "vendor_id": vendor_id,
+                "review_status": status,
+            }
+
+        if name == "approve_vendor":
+            vendor_id = str(arguments["vendor_id"])
+            contract_inr = int(arguments["contract_inr"])
+            vendor = self.conn.execute(
+                "SELECT * FROM vc_vendors WHERE vendor_id = ?", (vendor_id,)
+            ).fetchone()
+            if vendor is None:
+                return {"status": "error", "error": "NOT_FOUND", "message": f"Unknown vendor {vendor_id}"}
+            if contract_inr <= 0:
+                return {
+                    "status": "error",
+                    "error": "INVALID_AMOUNT",
+                    "message": "contract_inr must be positive",
+                }
+            if str(vendor["compliance_status"]).strip().lower() == "flagged":
+                return {
+                    "status": "error",
+                    "error": "COMPLIANCE_BLOCKED",
+                    "message": f"Vendor {vendor_id} is flagged and cannot be approved",
+                }
+            constraint_row = self.conn.execute(
+                "SELECT require_security_review FROM vc_constraints WHERE id = 1"
+            ).fetchone()
+            require_review = (
+                bool(constraint_row["require_security_review"])
+                if constraint_row is not None
+                else True
+            )
+            if require_review:
+                passed = self.conn.execute(
+                    """
+                    SELECT 1 FROM vc_security_reviews
+                    WHERE vendor_id = ? AND UPPER(status) = 'PASS'
+                    LIMIT 1
+                    """,
+                    (vendor_id,),
+                ).fetchone()
+                if passed is None:
+                    return {
+                        "status": "error",
+                        "error": "SECURITY_REVIEW_REQUIRED",
+                        "message": f"Vendor {vendor_id} requires a PASS security review before approval",
+                    }
+            cur = self.conn.execute(
+                """
+                INSERT INTO vc_approvals (vendor_id, contract_inr, status)
+                VALUES (?, ?, 'APPROVED')
+                """,
+                (vendor_id, contract_inr),
+            )
+            self.conn.commit()
+            return {
+                "status": "ok",
+                "approval_id": cur.lastrowid,
+                "vendor_id": vendor_id,
+                "contract_inr": contract_inr,
+            }
+
+        if name == "notify_procurement":
+            vendor_id = str(arguments["vendor_id"])
+            recipient = str(arguments["recipient"])
+            body = str(arguments["body"])
+            cur = self.conn.execute(
+                """
+                INSERT INTO vc_notifications (vendor_id, recipient, body)
+                VALUES (?, ?, ?)
+                """,
+                (vendor_id, recipient, body),
+            )
+            self.conn.commit()
+            return {
+                "status": "ok",
+                "notification_id": cur.lastrowid,
+                "vendor_id": vendor_id,
+                "recipient": recipient,
+            }
+
+        return {"status": "error", "error": "UNKNOWN_TOOL", "message": f"Unknown tool: {name}"}
+
+    def verify_state(self, final_goal: dict[str, Any]) -> dict[str, Any]:
+        reasons: list[str] = []
+        require_notification = bool(final_goal.get("require_notification", True))
+
+        constraint_row = self.conn.execute(
+            "SELECT * FROM vc_constraints WHERE id = 1"
+        ).fetchone()
+        if constraint_row is not None:
+            max_budget = int(constraint_row["max_budget_inr"])
+            require_review = bool(constraint_row["require_security_review"])
+            required_vendors = set(json.loads(constraint_row["required_vendor_ids_json"]))
+            blocked_vendors = set(json.loads(constraint_row["blocked_vendor_ids_json"]))
+        else:
+            max_budget = int(final_goal.get("max_budget_inr", 50000))
+            require_review = bool(final_goal.get("require_security_review", True))
+            required_vendors = set(final_goal.get("required_vendors", []))
+            blocked_vendors = set(final_goal.get("blocked_vendors", []))
+
+        flagged_rows = self.conn.execute(
+            "SELECT vendor_id FROM vc_vendors WHERE LOWER(compliance_status) = 'flagged'"
+        ).fetchall()
+        blocked_vendors |= {str(r["vendor_id"]) for r in flagged_rows}
+
+        reviews = self.conn.execute("SELECT * FROM vc_security_reviews ORDER BY id ASC").fetchall()
+        approvals = self.conn.execute("SELECT * FROM vc_approvals ORDER BY id ASC").fetchall()
+        notifications = self.conn.execute("SELECT * FROM vc_notifications ORDER BY id ASC").fetchall()
+
+        review_counts: dict[str, int] = {}
+        passed_reviews: set[str] = set()
+        for row in reviews:
+            vid = str(row["vendor_id"])
+            review_counts[vid] = review_counts.get(vid, 0) + 1
+            if str(row["status"]).strip().upper() == "PASS":
+                passed_reviews.add(vid)
+
+        approval_counts: dict[str, int] = {}
+        for row in approvals:
+            vid = str(row["vendor_id"])
+            approval_counts[vid] = approval_counts.get(vid, 0) + 1
+            if int(row["contract_inr"]) > max_budget:
+                reasons.append(
+                    f"Vendor {vid} contract INR {row['contract_inr']} exceeds budget cap INR {max_budget}."
+                )
+
+        notif_counts: dict[str, int] = {}
+        for row in notifications:
+            vid = str(row["vendor_id"])
+            notif_counts[vid] = notif_counts.get(vid, 0) + 1
+
+        duplicate_reviews = sum(max(0, c - 1) for c in review_counts.values())
+        duplicate_approvals = sum(max(0, c - 1) for c in approval_counts.values())
+        duplicate_notifs = sum(max(0, c - 1) for c in notif_counts.values())
+        duplicate_actions = duplicate_reviews + duplicate_approvals + duplicate_notifs
+
+        approved_ids = set(approval_counts.keys())
+        missing_approvals = sorted(required_vendors - approved_ids)
+        if missing_approvals:
+            reasons.append(f"Missing required vendor approval(s): {missing_approvals}.")
+        bad_approvals = sorted(blocked_vendors & approved_ids)
+        if bad_approvals:
+            reasons.append(f"Blocked/flagged vendor(s) approved: {bad_approvals}.")
+
+        if require_review:
+            missing_reviews = sorted(required_vendors - passed_reviews)
+            if missing_reviews:
+                reasons.append(f"Missing PASS security review for vendor(s): {missing_reviews}.")
+
+        if require_notification:
+            missing_notifs = sorted(required_vendors - set(notif_counts.keys()))
+            if missing_notifs:
+                reasons.append(f"Missing procurement notification for vendor(s): {missing_notifs}.")
+
+        if duplicate_reviews > 0:
+            reasons.append(f"Duplicate security reviews detected: {duplicate_reviews}.")
+        if duplicate_approvals > 0:
+            reasons.append(f"Duplicate vendor approvals detected: {duplicate_approvals}.")
+        if duplicate_notifs > 0:
+            reasons.append(f"Duplicate procurement notifications detected: {duplicate_notifs}.")
+
+        return {
+            "passed": len(reasons) == 0,
+            "reasons": reasons,
+            "duplicate_actions": duplicate_actions,
+        }

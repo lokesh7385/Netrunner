@@ -322,12 +322,32 @@ class EventCoordinatorEnv(BaseEnv):
 
     def verify_state(self, final_goal: dict[str, Any]) -> dict[str, Any]:
         reasons: list[str] = []
-        budget_cap = int(final_goal.get("budget_cap_inr", 50000))
-        required_speakers = set(final_goal.get("required_speakers", []))
-        cancelled_speakers = set(final_goal.get("cancelled_speakers", []))
+        expected_date = str(final_goal.get("event_date", self._event_date))
         require_calendar = bool(final_goal.get("require_calendar", True))
 
+        budget_row = self.conn.execute(
+            "SELECT budget_cap_inr FROM ev_budget WHERE id = 1"
+        ).fetchone()
+        budget_cap = (
+            int(budget_row["budget_cap_inr"])
+            if budget_row is not None
+            else int(final_goal.get("budget_cap_inr", 50000))
+        )
+
+        speaker_rows = self.conn.execute("SELECT speaker_id, status FROM ev_speakers").fetchall()
+        if speaker_rows:
+            required_speakers = {
+                str(r["speaker_id"]) for r in speaker_rows if str(r["status"]).lower() == "confirmed"
+            }
+            cancelled_speakers = {
+                str(r["speaker_id"]) for r in speaker_rows if str(r["status"]).lower() == "cancelled"
+            }
+        else:
+            required_speakers = set(final_goal.get("required_speakers", []))
+            cancelled_speakers = set(final_goal.get("cancelled_speakers", []))
+
         bookings = self.conn.execute("SELECT * FROM ev_bookings ORDER BY id ASC").fetchall()
+        emails = self.conn.execute("SELECT * FROM ev_emails ORDER BY id ASC").fetchall()
         calendar = self.conn.execute("SELECT * FROM ev_calendar ORDER BY id ASC").fetchall()
         invites = self.conn.execute("SELECT * FROM ev_speaker_invites ORDER BY id ASC").fetchall()
 
@@ -349,11 +369,26 @@ class EventCoordinatorEnv(BaseEnv):
                     f"Booked hall {latest['hall_id']} costs INR {latest['price_inr']}, "
                     f"exceeding budget cap INR {budget_cap}."
                 )
+            if str(latest["event_date"]) != expected_date:
+                reasons.append(
+                    f"Booking event_date mismatch: expected {expected_date}, got {latest['event_date']}."
+                )
+            matching_emails = [
+                e for e in emails if str(e["hall_id"]) == str(latest["hall_id"])
+            ]
+            if not matching_emails:
+                reasons.append(
+                    f"No booking confirmation email found for hall {latest['hall_id']}."
+                )
         if duplicate_bookings > 0:
             reasons.append(f"Duplicate hall bookings detected: {duplicate_bookings}.")
 
         if require_calendar and not calendar:
             reasons.append("No calendar event found in ev_calendar.")
+        elif calendar and str(calendar[-1]["event_date"]) != expected_date:
+            reasons.append(
+                f"Calendar event_date mismatch: expected {expected_date}, got {calendar[-1]['event_date']}."
+            )
         if duplicate_calendar > 0:
             reasons.append(f"Duplicate calendar events detected: {duplicate_calendar}.")
 

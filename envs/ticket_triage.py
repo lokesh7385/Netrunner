@@ -247,8 +247,13 @@ class TicketTriageEnv(BaseEnv):
     def verify_state(self, final_goal: dict[str, Any]) -> dict[str, Any]:
         reasons: list[str] = []
         required_assignments: dict[str, str] = final_goal.get("required_assignments", {})
-        required_escalations = set(final_goal.get("required_escalations", []))
         require_status = bool(final_goal.get("require_status_update", True))
+
+        live_p1_rows = self.conn.execute(
+            "SELECT ticket_id FROM tkt_tickets WHERE UPPER(priority) = 'P1'"
+        ).fetchall()
+        live_p1 = {str(r["ticket_id"]) for r in live_p1_rows}
+        required_escalations = live_p1 | set(final_goal.get("required_escalations", []))
 
         assignments = self.conn.execute("SELECT * FROM tkt_assignments").fetchall()
         escalations = self.conn.execute("SELECT * FROM tkt_escalations").fetchall()
@@ -286,6 +291,15 @@ class TicketTriageEnv(BaseEnv):
         missing_esc = sorted(required_escalations - set(esc_counts.keys()))
         if missing_esc:
             reasons.append(f"Missing P1 escalations: {missing_esc}.")
+        wrong_severity = [
+            f"{row['ticket_id']}:{row['severity']}"
+            for row in escalations
+            if str(row["severity"]).strip().upper() != "P1"
+        ]
+        if wrong_severity:
+            reasons.append(
+                f"Escalations must have severity P1; got invalid severity: {wrong_severity}."
+            )
         if duplicate_escalations > 0:
             reasons.append(f"Duplicate escalations detected: {duplicate_escalations}.")
         if duplicate_assignments > 0:
