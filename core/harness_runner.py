@@ -18,6 +18,37 @@ from core.verifier import Verifier
 from envs.base import BaseEnv
 
 _SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_MAX_TOOL_CONTENT_CHARS = 1500
+_MAX_RECENT_MESSAGES = 10
+
+
+def _compact_tool_content(result: dict[str, Any], limit: int = _MAX_TOOL_CONTENT_CHARS) -> str:
+    """Serialize a tool result for LLM history, capping oversized payloads."""
+    raw = json.dumps(result, ensure_ascii=False)
+    if len(raw) <= limit:
+        return raw
+    return json.dumps(
+        {
+            "truncated": True,
+            "original_chars": len(raw),
+            "preview": raw[: max(200, limit - 120)],
+        },
+        ensure_ascii=False,
+    )
+
+
+def _trim_messages(messages: list[dict[str, Any]], keep_recent: int = _MAX_RECENT_MESSAGES) -> list[dict[str, Any]]:
+    """Keep pinned system Ledger + initial goal + latest complete turns.
+
+    Advances the trim boundary past orphaned ``role='tool'`` entries so
+    OpenAI/Gemini tool-call message pairs remain valid.
+    """
+    if len(messages) <= 2 + keep_recent:
+        return messages
+    start = len(messages) - keep_recent
+    while start < len(messages) and messages[start].get("role") == "tool":
+        start += 1
+    return messages[:2] + messages[start:]
 
 
 def _validate_run_id(run_id: str | None) -> str:
@@ -180,11 +211,12 @@ class HarnessRunner:
                         }
                     )
 
-                # Always pin the latest ledger block at message[0].
+                # Always pin the latest ledger block at message[0] and trim old turns.
                 messages[0] = {
                     "role": "system",
                     "content": self._build_system_prompt(ledger),
                 }
+                messages = _trim_messages(messages)
 
                 response = self.llm.chat_with_tools(
                     messages=messages,
@@ -351,10 +383,9 @@ class HarnessRunner:
                         {
                             "role": "tool",
                             "tool_call_id": tc.id,
-                            "content": json.dumps(result, ensure_ascii=False),
+                            "content": _compact_tool_content(result),
                         }
                     )
-
                     if retry_exhausted:
                         break
 
