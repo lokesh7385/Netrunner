@@ -108,14 +108,9 @@ class Ledger:
             or incoming_goal.get("goal_version")
             or (self.goal_version + 1)
         )
-        self.goal_version = max(self.goal_version + 1, incoming_version)
-        self.goal_updates_received += 1
+        next_version = max(self.goal_version + 1, incoming_version)
 
-        merged_goal = dict(self.current_goal)
-        merged_goal.update(incoming_goal)
-        merged_goal["goal_version"] = self.goal_version
-        self.current_goal = merged_goal
-
+        # Validate constraints BEFORE mutating any ledger state.
         merged_constraints = dict(self.constraints)
         for k, v in incoming_goal.items():
             if k in {"task", "goal_version"}:
@@ -132,6 +127,14 @@ class Ledger:
         note = event_dict.get("message") or event_dict.get("instruction")
         if note:
             merged_constraints["latest_update"] = str(note)
+
+        merged_goal = dict(self.current_goal)
+        merged_goal.update(incoming_goal)
+        merged_goal["goal_version"] = next_version
+
+        self.goal_version = next_version
+        self.goal_updates_received += 1
+        self.current_goal = merged_goal
         self.constraints = merged_constraints
 
         self._upsert("goal", "goal", self.current_goal)

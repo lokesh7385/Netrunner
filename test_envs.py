@@ -469,6 +469,87 @@ def test_unseen_vendor_check_env() -> None:
     assert rep_dup["duplicate_actions"] > 0
 
 
+def test_step3_high_security_and_logic_fixes() -> None:
+    """Adversarial regression tests for the 5 HIGH audit fixes in Step 3."""
+    from envs.web_research import _validate_public_url
+
+    # 1. FaultInjector rolls back _stale_cache when a mutating write fails.
+    base_ec = EventCoordinatorEnv(fault_config=FaultConfig(stale_read=True))
+    fi_ec = FaultInjector(base_ec, fault_config=FaultConfig(stale_read=True, stale_read_tools=["get_booking_status"]))
+    assert fi_ec.execute_tool("book_hall", {"hall_id": "NOPE", "event_date": "2026-12-28"})["status"] == "error"
+    assert "get_booking_status" not in fi_ec._stale_pending
+    assert "get_booking_status" not in fi_ec._stale_cache
+
+    # 2a. WebResearchEnv: failed web_scrape must NOT mark URL verified=True.
+    class FailingScrapeOlostep:
+        def web_search(self, query: str, limit: int = 5) -> dict:
+            return {"query": query, "links": [], "credits_consumed": 0.0, "cached": True}
+
+        def web_scrape(self, url: str, max_age: int = 0) -> dict:
+            return {"status": "error", "error": "HTTP_404", "message": "Not found"}
+
+    wr = WebResearchEnv(olostep_client=FailingScrapeOlostep())  # type: ignore[arg-type]
+    assert wr.execute_tool("web_scrape", {"url": "https://example.com/missing"})["status"] == "error"
+    saved = wr.execute_tool(
+        "save_shortlist_item",
+        {"name": "Ghost", "url": "https://example.com/missing", "price_inr": 10000, "features": ["projector"]},
+    )
+    assert saved["status"] == "ok" and saved["verified"] is False
+
+    # 2b. WebResearchEnv: reject price_inr <= 0, bool, NaN.
+    for bad_price in (0, -500, True, float("nan"), float("inf")):
+        bad_res = wr.execute_tool(
+            "save_shortlist_item",
+            {"name": "Bad", "url": "https://example.com/ok", "price_inr": bad_price, "features": ["projector"]},
+        )
+        assert bad_res["status"] == "error" and bad_res["error"] == "INVALID_PRICE", (bad_price, bad_res)
+
+    # 2c. _validate_public_url blocks alternate IPs, CGNAT, IPv4-mapped IPv6, metadata, backslashes.
+    for bad_url in (
+        "http://127.1/secret",
+        "http://2130706433/secret",
+        "http://0x7f000001/secret",
+        "http://0177.0.0.1/secret",
+        "http://100.64.0.1/internal",
+        "http://[::ffff:127.0.0.1]/secret",
+        "http://[::ffff:169.254.169.254]/latest/meta-data/",
+        "http://metadata.google.internal/computeMetadata/v1/",
+        "http://127.0.0.1\\@example.com/",
+        "http://0/admin",
+    ):
+        assert _validate_public_url(bad_url) is not None, f"Should block SSRF URL: {bad_url}"
+
+    # 3. OrderRefundEnv: order_id existence check, amount > 0, no silent skip when row missing.
+    oe = OrderRefundEnv()
+    assert oe.execute_tool("issue_refund", {"order_id": "ORD-NOPE", "amount_inr": 100, "reason": "x"})["error"] == "NOT_FOUND"
+    assert oe.execute_tool("create_replacement_order", {"order_id": "ORD-NOPE", "sku": "SKU-PRO-2"})["error"] == "NOT_FOUND"
+    assert oe.execute_tool("send_customer_email", {"order_id": "ORD-NOPE", "recipient": "a@b.com", "body": "x"})["error"] == "NOT_FOUND"
+    for bad_amt in (0, -4500, True):
+        res_amt = oe.execute_tool("issue_refund", {"order_id": "ORD-1001", "amount_inr": bad_amt, "reason": "bad"})
+        assert res_amt["status"] == "error" and res_amt["error"] == "INVALID_AMOUNT"
+    # Issue wrong refund amount, delete order row, verify_state must still catch mismatch via goal.
+    assert oe.execute_tool("issue_refund", {"order_id": "ORD-1001", "amount_inr": 100, "reason": "short"})["status"] == "ok"
+    assert oe.execute_tool("send_customer_email", {"order_id": "ORD-1001", "recipient": "a@b.com", "body": "ok"})["status"] == "ok"
+    oe.conn.execute("DELETE FROM ord_orders WHERE order_id = 'ORD-1001'")
+    oe.conn.commit()
+    rep_missing = oe.verify_state(oe.get_initial_goal())
+    assert rep_missing["passed"] is False
+    assert any("mismatch" in r.lower() for r in rep_missing["reasons"]), rep_missing["reasons"]
+
+    # 4. UnseenVendorCheckEnv: reject bool and contract_inr > max_contract_inr.
+    vc = UnseenVendorCheckEnv()
+    assert vc.execute_tool("record_security_review", {"vendor_id": "VND-102", "status": "PASS", "reviewer_notes": "ok"})["status"] == "ok"
+    assert vc.execute_tool("approve_vendor", {"vendor_id": "VND-102", "contract_inr": True})["error"] == "INVALID_AMOUNT"
+    assert vc.execute_tool("approve_vendor", {"vendor_id": "VND-102", "contract_inr": 45000})["error"] == "EXCEEDS_VENDOR_CAP"
+
+    # 5. EventCoordinatorEnv.get_budget handles missing row gracefully (no TypeError).
+    ec = EventCoordinatorEnv()
+    ec.conn.execute("DELETE FROM ev_budget WHERE id = 1")
+    ec.conn.commit()
+    res_budget = ec.execute_tool("get_budget", {})
+    assert res_budget["status"] == "error" and res_budget["error"] == "NOT_FOUND"
+
+
 if __name__ == "__main__":
     test_reset_all_envs()
     test_book_hall_timeout_after_write_commits_and_emails()
@@ -478,4 +559,5 @@ if __name__ == "__main__":
     test_live_db_constraints_and_domain_guards()
     test_web_research_url_bounds_and_credits_sanitization()
     test_unseen_vendor_check_env()
+    test_step3_high_security_and_logic_fixes()
     print("ALL STEP 2 ENV TESTS PASSED")

@@ -2,7 +2,7 @@
 
 A minimal, task-agnostic Python execution harness designed to help LLM agents reliably complete unfamiliar multi-step tasks under faults (timeouts after write, ambiguous tool responses, random HTTP 500s, and mid-run goal changes).
 
-> **Status: Step 1 Scaffold Complete (with Olostep integration).** `config.yaml`, `core/config.py`, `core/db.py`, `core/llm_client.py`, `core/olostep_client.py`, `envs/base.py`, and `smoke_test.py` are implemented. Steps 2–6 (`ledger`, `middleware`, `verifier`, runners, `fault_injector`, task environments including `web_research`, evaluation suite, and Streamlit UI) are clean stubs with `TODO` docstrings.
+> **Status: Core Harness, 5 Environments, Benchmark Suite & Streamlit UI Implemented.** Includes `Ledger`, `ToolMiddleware` (idempotency + scoped reconciliation), `Verifier` (budget, retry, and ambiguity gates), `BaselineRunner` vs. `HarnessRunner`, deterministic `FaultInjector`, 5 SQLite environments (`event_coordinator`, `order_refund`, `ticket_triage`, `unseen_vendor_check`, `web_research` with Olostep caching), `eval/test_benchmark.py`, and the 2-column Streamlit dashboard (`ui/app.py`).
 
 ![AI-02: Harness Architecture Banner](docs/screenshots/architecture-banner.jpg)
 

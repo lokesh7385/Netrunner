@@ -16,6 +16,7 @@ ENV_NAMES = [
     "event_coordinator",
     "order_refund",
     "ticket_triage",
+    "unseen_vendor_check",
     "web_research",
 ]
 
@@ -174,6 +175,25 @@ def trial_logger() -> TrialLogger:
     return TrialLogger()
 
 
+def _assert_no_infra_errors(record: dict[str, Any]) -> None:
+    """Fail loudly if a benchmark trial hit missing Olostep cache or client infra errors."""
+    infra_markers = (
+        "No cached Olostep",
+        "NO_OLOSTEP_CLIENT",
+        "OLOSTEP_API_KEY is missing",
+    )
+    for event in record.get("trace") or []:
+        result = event.get("result")
+        if isinstance(result, dict) and result.get("status") == "error":
+            text = f"{result.get('error', '')} {result.get('message', '')}"
+            for marker in infra_markers:
+                if marker in text:
+                    pytest.fail(
+                        f"Infrastructure/cache error in {record.get('runner')}[{record.get('env_name')}]: "
+                        f"{text.strip()}"
+                    )
+
+
 @pytest.mark.parametrize("env_name", ENV_NAMES)
 def test_baseline_benchmark(env_name: str, trial_logger: TrialLogger) -> None:
     """Run raw Baseline under identical chaos settings and log the TrialResult."""
@@ -190,6 +210,7 @@ def test_baseline_benchmark(env_name: str, trial_logger: TrialLogger) -> None:
     _SESSION_RESULTS.append(record)
     assert record["runner"] == "baseline"
     assert record["env_name"] == env_name
+    _assert_no_infra_errors(record)
 
 
 @pytest.mark.parametrize("env_name", ENV_NAMES)
@@ -212,3 +233,4 @@ def test_harness_benchmark(env_name: str, trial_logger: TrialLogger) -> None:
     _SESSION_RESULTS.append(record)
     assert record["runner"] == "harness"
     assert record["env_name"] == env_name
+    _assert_no_infra_errors(record)

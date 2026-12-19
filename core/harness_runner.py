@@ -137,6 +137,8 @@ class HarnessRunner:
             credits_used_total = 0.0
             goal_change_seen = False
             steps_taken = 0
+            budget_exceeded = False
+            retry_exhausted = False
             final_report: dict[str, Any] = {
                 "passed": False,
                 "reasons": ["Max steps reached before verification passed."],
@@ -147,7 +149,12 @@ class HarnessRunner:
                 steps_taken = step
                 within_budget, budget_reason = verifier.check_budget(step, tokens_used)
                 if not within_budget:
-                    final_report["reasons"] = [budget_reason or "Budget exceeded."]
+                    budget_exceeded = True
+                    final_report = {
+                        "passed": False,
+                        "reasons": [budget_reason or "Budget exceeded."],
+                        "duplicate_actions": 0,
+                    }
                     break
 
                 # Check for mid-run goal/constraint update before calling the LLM.
@@ -275,6 +282,15 @@ class HarnessRunner:
                             result = dict(result)
                             result["retry_budget_exhausted"] = True
                             result["retry_reason"] = retry_reason
+                            retry_exhausted = True
+                            final_report = {
+                                "passed": False,
+                                "reasons": [
+                                    retry_reason
+                                    or f"Retry limit ({self.settings.retry_limit}) exceeded for {tc.name}."
+                                ],
+                                "duplicate_actions": 0,
+                            }
 
                     # Update ledger based on outcome.
                     if result.get("outcome") == STATUS_UNKNOWN_OUTCOME and idem_key:
@@ -339,9 +355,40 @@ class HarnessRunner:
                         }
                     )
 
-            # Final ground-truth check if loop exited via budget/max_steps.
+                    if retry_exhausted:
+                        break
+
+                if retry_exhausted:
+                    break
+
+            # Never overwrite budget/retry exit reasons or flip passed=True when
+            # exiting via max_steps/max_tokens/retry_limit or with unresolved ambiguities.
             if not final_report.get("passed"):
-                final_report = env.verify_state(ledger.current_goal)
+                live_report = env.verify_state(ledger.current_goal)
+                final_report = dict(final_report)
+                final_report["passed"] = False
+                final_report["duplicate_actions"] = max(
+                    int(final_report.get("duplicate_actions", 0) or 0),
+                    int(live_report.get("duplicate_actions", 0) or 0),
+                )
+                if "olostep_credits_used" in live_report:
+                    final_report["olostep_credits_used"] = max(
+                        float(final_report.get("olostep_credits_used", 0.0) or 0.0),
+                        float(live_report.get("olostep_credits_used", 0.0) or 0.0),
+                    )
+                unresolved_after = [
+                    item["idempotency_key"]
+                    for item in middleware.get_unresolved_keys()
+                ]
+                if not budget_exceeded and not retry_exhausted and unresolved_after:
+                    existing_reasons = list(final_report.get("reasons", []))
+                    unresolved_msg = (
+                        f"Unresolved UNKNOWN_OUTCOME action(s): {unresolved_after}. "
+                        "Reconcile with read-only tools before finishing."
+                    )
+                    if unresolved_msg not in existing_reasons:
+                        existing_reasons.append(unresolved_msg)
+                    final_report["reasons"] = existing_reasons
 
             passed = bool(final_report.get("passed", False))
             duplicate_actions = int(final_report.get("duplicate_actions", 0))

@@ -22,6 +22,7 @@ ENV_OPTIONS = [
     "event_coordinator",
     "order_refund",
     "ticket_triage",
+    "unseen_vendor_check",
     "web_research",
 ]
 CONFIG_PATH = "config.yaml"

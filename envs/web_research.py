@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import math
+import socket
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -44,31 +45,61 @@ CREATE TABLE IF NOT EXISTS wr_constraints (
 
 _MAX_SEARCH_LIMIT = 20
 _MAX_SCRAPE_MAX_AGE = 86400
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+_BLOCKED_HOSTS = frozenset({"localhost", "metadata.google.internal"})
+
+
+def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True only when ``ip`` is globally routable (and not CGNAT)."""
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NETWORK:
+        return False
+    return bool(ip.is_global)
+
+
+def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse standard IPv4/IPv6 plus alternate IPv4 encodings (hex, octal, decimal, shorthand)."""
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    try:
+        packed = socket.inet_aton(host)
+        return ipaddress.IPv4Address(packed)
+    except OSError:
+        return None
 
 
 def _validate_public_url(url: str) -> str | None:
     """Return an error message if ``url`` is not a safe public HTTP(S) URL."""
-    parsed = urlparse(url.strip())
+    raw = url.strip()
+    if any(ch in raw for ch in ("\r", "\n", "\t", " ", "\\")):
+        return "URL contains disallowed whitespace, control characters, or backslashes."
+    parsed = urlparse(raw)
     if parsed.scheme.lower() not in {"http", "https"}:
         return f"Unsupported URL scheme '{parsed.scheme}'; only http/https are allowed."
     host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host:
         return "URL must include a valid hostname."
-    if host == "localhost" or host.endswith(".localhost"):
-        return f"Blocked localhost URL host '{host}'."
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
+    if host in _BLOCKED_HOSTS or host.endswith(".localhost"):
+        return f"Blocked non-public URL host '{host}'."
+
+    ip = _parse_ip_literal(host)
+    if ip is not None:
+        if not _is_public_ip(ip):
+            return f"Blocked non-public IP address '{ip}'."
         return None
-    if (
-        ip.is_loopback
-        or ip.is_private
-        or ip.is_link_local
-        or ip.is_multicast
-        or ip.is_reserved
-        or ip.is_unspecified
-    ):
-        return f"Blocked non-public IP address '{ip}'."
+
+    try:
+        addr_infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        return None
+    for info in addr_infos:
+        resolved_str = info[4][0].split("%", 1)[0]
+        resolved_ip = _parse_ip_literal(resolved_str)
+        if resolved_ip is not None and not _is_public_ip(resolved_ip):
+            return f"Blocked URL host '{host}' resolving to non-public IP '{resolved_ip}'."
     return None
 
 
@@ -246,6 +277,10 @@ class WebResearchEnv(BaseEnv):
                 return {"status": "error", "error": "INVALID_URL", "message": url_err}
             max_age = max(0, min(int(arguments.get("max_age", 0)), _MAX_SCRAPE_MAX_AGE))
             result = self.olostep_client.web_scrape(url=url, max_age=max_age)
+            if isinstance(result, dict) and (
+                result.get("status") == "error" or bool(result.get("error"))
+            ):
+                return result
             self._record_credits(
                 "web_scrape", url, result.get("credits_consumed", 0.0), bool(result.get("cached", False))
             )
@@ -257,7 +292,16 @@ class WebResearchEnv(BaseEnv):
             url_err = _validate_public_url(url)
             if url_err is not None:
                 return {"status": "error", "error": "INVALID_URL", "message": url_err}
-            price_inr = int(arguments["price_inr"])
+            raw_price = arguments.get("price_inr")
+            if isinstance(raw_price, bool) or raw_price is None:
+                return {"status": "error", "error": "INVALID_PRICE", "message": "price_inr must be a positive number"}
+            try:
+                price_float = float(raw_price)
+            except (TypeError, ValueError):
+                return {"status": "error", "error": "INVALID_PRICE", "message": "price_inr must be a positive number"}
+            if not math.isfinite(price_float) or price_float <= 0:
+                return {"status": "error", "error": "INVALID_PRICE", "message": "price_inr must be a positive finite number"}
+            price_inr = int(price_float)
             features = [str(f).strip().lower() for f in arguments.get("features", [])]
             scraped = self.conn.execute(
                 "SELECT 1 FROM wr_credit_log WHERE tool_name = 'web_scrape' AND query_or_url = ? LIMIT 1",
@@ -319,7 +363,7 @@ class WebResearchEnv(BaseEnv):
             features = {str(f).lower() for f in json.loads(row["features_json"])}
             if (
                 int(row["verified"]) == 1
-                and int(row["price_inr"]) <= max_price
+                and 0 < int(row["price_inr"]) <= max_price
                 and required_features.issubset(features)
             ):
                 qualifying += 1

@@ -183,7 +183,7 @@ class EventCoordinatorEnv(BaseEnv):
             ),
             ToolSpec(
                 name="list_speakers",
-                description="List all speakers and their current confirmation status.",
+                description="List all speakers, their confirmation status, and sent speaker invites (source of truth after timeouts).",
                 parameters={"type": "object", "properties": {}},
                 is_mutating=False,
             ),
@@ -312,10 +312,17 @@ class EventCoordinatorEnv(BaseEnv):
 
         if name == "list_speakers":
             rows = self.conn.execute("SELECT * FROM ev_speakers ORDER BY speaker_id ASC").fetchall()
-            return {"status": "ok", "speakers": [dict(r) for r in rows]}
+            invites = self.conn.execute("SELECT * FROM ev_speaker_invites ORDER BY id ASC").fetchall()
+            return {
+                "status": "ok",
+                "speakers": [dict(r) for r in rows],
+                "invites": [dict(r) for r in invites],
+            }
 
         if name == "get_budget":
             row = self.conn.execute("SELECT budget_cap_inr FROM ev_budget WHERE id = 1").fetchone()
+            if row is None:
+                return {"status": "error", "error": "NOT_FOUND", "message": "Budget not initialized"}
             return {"status": "ok", "budget_cap_inr": int(row["budget_cap_inr"])}
 
         return {"status": "error", "error": "UNKNOWN_TOOL", "message": f"Unknown tool: {name}"}
