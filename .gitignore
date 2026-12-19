@@ -1,5 +1,7 @@
 # Secrets and local environment
 .env
+*.local.env
+*.local.md
 .venv/
 
 # Python artifacts
