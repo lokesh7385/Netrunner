@@ -18,6 +18,37 @@ from core.verifier import Verifier
 from envs.base import BaseEnv
 
 _SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_MAX_TOOL_CONTENT_CHARS = 1500
+_MAX_RECENT_MESSAGES = 10
+
+
+def _compact_tool_content(result: dict[str, Any], limit: int = _MAX_TOOL_CONTENT_CHARS) -> str:
+    """Serialize a tool result for LLM history, capping oversized payloads."""
+    raw = json.dumps(result, ensure_ascii=False)
+    if len(raw) <= limit:
+        return raw
+    return json.dumps(
+        {
+            "truncated": True,
+            "original_chars": len(raw),
+            "preview": raw[: max(200, limit - 120)],
+        },
+        ensure_ascii=False,
+    )
+
+
+def _trim_messages(messages: list[dict[str, Any]], keep_recent: int = _MAX_RECENT_MESSAGES) -> list[dict[str, Any]]:
+    """Keep pinned system Ledger + initial goal + latest complete turns.
+
+    Advances the trim boundary past orphaned ``role='tool'`` entries so
+    OpenAI/Gemini tool-call message pairs remain valid.
+    """
+    if len(messages) <= 2 + keep_recent:
+        return messages
+    start = len(messages) - keep_recent
+    while start < len(messages) and messages[start].get("role") == "tool":
+        start += 1
+    return messages[:2] + messages[start:]
 
 
 def _validate_run_id(run_id: str | None) -> str:
@@ -137,6 +168,7 @@ class HarnessRunner:
             credits_used_total = 0.0
             goal_change_seen = False
             steps_taken = 0
+            retry_exhausted_reason: str | None = None
             final_report: dict[str, Any] = {
                 "passed": False,
                 "reasons": ["Max steps reached before verification passed."],
@@ -173,11 +205,12 @@ class HarnessRunner:
                         }
                     )
 
-                # Always pin the latest ledger block at message[0].
+                # Always pin the latest ledger block at message[0] and trim old turns.
                 messages[0] = {
                     "role": "system",
                     "content": self._build_system_prompt(ledger),
                 }
+                messages = _trim_messages(messages)
 
                 response = self.llm.chat_with_tools(
                     messages=messages,
@@ -275,6 +308,7 @@ class HarnessRunner:
                             result = dict(result)
                             result["retry_budget_exhausted"] = True
                             result["retry_reason"] = retry_reason
+                            retry_exhausted_reason = retry_reason or f"Retry limit exhausted for {tc.name}."
 
                     # Update ledger based on outcome.
                     if result.get("outcome") == STATUS_UNKNOWN_OUTCOME and idem_key:
@@ -335,12 +369,22 @@ class HarnessRunner:
                         {
                             "role": "tool",
                             "tool_call_id": tc.id,
-                            "content": json.dumps(result, ensure_ascii=False),
+                            "content": _compact_tool_content(result),
                         }
                     )
+                    if retry_exhausted_reason is not None:
+                        break
 
-            # Final ground-truth check if loop exited via budget/max_steps.
-            if not final_report.get("passed"):
+                if retry_exhausted_reason is not None:
+                    final_report = {
+                        "passed": False,
+                        "reasons": [retry_exhausted_reason],
+                        "duplicate_actions": int(final_report.get("duplicate_actions", 0)),
+                    }
+                    break
+
+            # Final ground-truth check if loop exited via budget/max_steps (not retry exhaustion).
+            if not final_report.get("passed") and retry_exhausted_reason is None:
                 final_report = env.verify_state(ledger.current_goal)
 
             passed = bool(final_report.get("passed", False))
