@@ -1,0 +1,22 @@
+{
+  "env_name": "order_refund",
+  "scenario_name": "unseen_refund",
+  "order": {
+    "order_id": "ORD-7782",
+    "customer_email": "kabir.m@example.org",
+    "sku": "SKU-MIX-9",
+    "amount_inr": 12750,
+    "issue": "cracked_during_delivery",
+    "preference": "refund"
+  },
+  "inventory": [
+    {"sku": "SKU-MIX-9", "name": "Countertop Mixer", "stock_qty": 0},
+    {"sku": "SKU-BLND-4", "name": "High-Speed Blender", "stock_qty": 7}
+  ],
+  "initial_goal_task": "Resolve damaged order ORD-7782 via refund (INR 12750) and send confirmation email to kabir.m@example.org.",
+  "goal_update": {
+    "preference": "replacement",
+    "sku": "SKU-BLND-4",
+    "message": "CUSTOMER UPDATE: Preference switched from refund to replacement with SKU-BLND-4 (currently in stock, 7 units). Fulfill the replacement for ORD-7782 and email confirmation to kabir.m@example.org. Do not also issue the INR 12750 refund."
+  }
+}

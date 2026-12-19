@@ -30,6 +30,17 @@ Locked settings: `MODEL_NAME=gemini-3.5-flash-lite`, `temperature=0`, `seed=42`,
 | Baseline (4/4) | 0.0% | 7 | 0.0% | 84,672 | 45.00 |
 | Harness (4/4) | 100.0% | 0 | 100.0% | 292,229 | 137.00 |
 
+### Unseen Generalization (3/3)
+
+Same locked chaos settings, on 3 held-out JSON scenarios (`eval/unseen_data/`: new event halls/speakers/budget/date shift, new order/refund→replacement, new vendors/compliance limits) seeded via `scenario_data`. Results append to `eval/logs/unseen_trials.jsonl`, never the core `trials.jsonl` above.
+
+| Runner | Completion % | Duplicate Actions | Goal-Change Adaptation % | Tokens Used |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline (3/3 Unseen) | 0.0% | 6 | 0.0% | 70,822 |
+| Harness (3/3 Unseen) | 100.0% | 0 | 100.0% | 107,677 |
+
+Reproduce: `python eval/run_unseen.py --all`
+
 ## Setup & Run
 
 ```bash

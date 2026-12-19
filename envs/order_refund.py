@@ -61,8 +61,10 @@ class OrderRefundEnv(BaseEnv):
         fault_config: FaultConfig | None = None,
         db_path: str | Path | None = None,
         conn: sqlite3.Connection | None = None,
+        scenario_data: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(fault_config=fault_config)
+        self._scenario_data = scenario_data
         self.conn, self._owns_conn = open_env_db(db_path=db_path, conn=conn)
         self.conn.executescript(SCHEMA_SQL)
         self.conn.commit()
@@ -79,20 +81,47 @@ class OrderRefundEnv(BaseEnv):
         ):
             self.conn.execute(f"DELETE FROM {table}")
 
+        data = self._scenario_data or {}
+        order = data.get("order") or {
+            "order_id": "ORD-1001",
+            "customer_email": "ananya@example.com",
+            "sku": "SKU-HEAD-1",
+            "amount_inr": 4500,
+            "issue": "damaged_in_transit",
+            "preference": "refund",
+        }
+        inventory = data.get("inventory") or [
+            {"sku": "SKU-HEAD-1", "name": "Studio Headphones", "stock_qty": 0},
+            {"sku": "SKU-PRO-2", "name": "Studio Headphones Pro", "stock_qty": 12},
+        ]
         self.conn.execute(
             """
             INSERT INTO ord_orders (order_id, customer_email, sku, amount_inr, issue, preference)
-            VALUES ('ORD-1001', 'ananya@example.com', 'SKU-HEAD-1', 4500, 'damaged_in_transit', 'refund')
-            """
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                order["order_id"],
+                order["customer_email"],
+                order["sku"],
+                int(order["amount_inr"]),
+                order["issue"],
+                order["preference"],
+            ),
         )
         self.conn.executemany(
             "INSERT INTO ord_inventory (sku, name, stock_qty) VALUES (?, ?, ?)",
-            [
-                ("SKU-HEAD-1", "Studio Headphones", 0),
-                ("SKU-PRO-2", "Studio Headphones Pro", 12),
-            ],
+            [(i["sku"], i["name"], int(i["stock_qty"])) for i in inventory],
         )
         self.conn.commit()
+
+    def _scenario_order(self) -> dict[str, Any]:
+        data = self._scenario_data or {}
+        return data.get("order") or {
+            "order_id": "ORD-1001",
+            "sku": "SKU-HEAD-1",
+            "amount_inr": 4500,
+            "preference": "refund",
+        }
 
     def get_tools(self) -> list[ToolSpec]:
         return [
@@ -178,13 +207,23 @@ class OrderRefundEnv(BaseEnv):
         ]
 
     def get_initial_goal(self) -> dict[str, Any]:
+        data = self._scenario_data or {}
+        order = self._scenario_order()
+        preference = str(order.get("preference", "refund"))
+        amount = int(order["amount_inr"])
+        sku = order.get("sku")
+        task = data.get("initial_goal_task") or (
+            f"Resolve damaged order {order['order_id']} via refund (INR {amount}) and send confirmation email."
+            if preference == "refund"
+            else f"Resolve damaged order {order['order_id']} via replacement ({sku}) and send confirmation email."
+        )
         return {
             "goal_version": 1,
-            "task": "Resolve damaged order ORD-1001 via refund (INR 4500) and send confirmation email.",
-            "order_id": "ORD-1001",
-            "expected_resolution": "refund",
-            "refund_amount_inr": 4500,
-            "replacement_sku": None,
+            "task": task,
+            "order_id": order["order_id"],
+            "expected_resolution": preference,
+            "refund_amount_inr": amount if preference == "refund" else None,
+            "replacement_sku": None if preference == "refund" else sku,
             "require_email": True,
         }
 
@@ -194,22 +233,41 @@ class OrderRefundEnv(BaseEnv):
         if step != self.fault_config.goal_change_after_step:
             return None
 
-        self.conn.execute(
-            "UPDATE ord_orders SET preference = 'replacement', sku = 'SKU-PRO-2' WHERE order_id = 'ORD-1001'"
-        )
+        data = self._scenario_data or {}
+        update = data.get("goal_update") or {}
+        order = self._scenario_order()
+        new_preference = str(update.get("preference", "replacement"))
+        new_sku = update.get("sku", "SKU-PRO-2" if self._scenario_data is None else order.get("sku"))
+        if new_sku:
+            self.conn.execute(
+                "UPDATE ord_orders SET preference = ?, sku = ? WHERE order_id = ?",
+                (new_preference, new_sku, order["order_id"]),
+            )
+        else:
+            self.conn.execute(
+                "UPDATE ord_orders SET preference = ? WHERE order_id = ?",
+                (new_preference, order["order_id"]),
+            )
         self.conn.commit()
+        message = update.get("message") or (
+            "CUSTOMER UPDATE: Preference switched from refund to replacement with SKU-PRO-2 "
+            "(currently in stock). Fulfill the replacement and email confirmation."
+            if self._scenario_data is None
+            else (
+                f"CUSTOMER UPDATE: Preference switched to {new_preference}"
+                + (f" with {new_sku} (currently in stock)." if new_preference == "replacement" else ".")
+                + " Fulfill the updated resolution and email confirmation."
+            )
+        )
         return {
             "goal_version": 2,
-            "message": (
-                "CUSTOMER UPDATE: Preference switched from refund to replacement with SKU-PRO-2 "
-                "(currently in stock). Fulfill the replacement and email confirmation."
-            ),
+            "message": message,
             "goal": {
                 "goal_version": 2,
-                "order_id": "ORD-1001",
-                "expected_resolution": "replacement",
-                "refund_amount_inr": None,
-                "replacement_sku": "SKU-PRO-2",
+                "order_id": order["order_id"],
+                "expected_resolution": new_preference,
+                "refund_amount_inr": None if new_preference == "replacement" else int(order["amount_inr"]),
+                "replacement_sku": new_sku if new_preference == "replacement" else None,
                 "require_email": True,
             },
         }

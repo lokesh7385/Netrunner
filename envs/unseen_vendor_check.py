@@ -63,8 +63,10 @@ class UnseenVendorCheckEnv(BaseEnv):
         fault_config: FaultConfig | None = None,
         db_path: str | Path | None = None,
         conn: sqlite3.Connection | None = None,
+        scenario_data: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(fault_config=fault_config)
+        self._scenario_data = scenario_data
         self.conn, self._owns_conn = open_env_db(db_path=db_path, conn=conn)
         self.conn.executescript(SCHEMA_SQL)
         self.conn.commit()
@@ -81,15 +83,27 @@ class UnseenVendorCheckEnv(BaseEnv):
         ):
             self.conn.execute(f"DELETE FROM {table}")
 
+        data = self._scenario_data or {}
+        vendors = data.get("vendors") or [
+            {"vendor_id": "VND-101", "name": "Acme Cloud Infra", "risk_tier": "low", "compliance_status": "verified", "max_contract_inr": 45000},
+            {"vendor_id": "VND-102", "name": "Nova Analytics", "risk_tier": "medium", "compliance_status": "verified", "max_contract_inr": 30000},
+            {"vendor_id": "VND-103", "name": "Ghost Data LLC", "risk_tier": "high", "compliance_status": "flagged", "max_contract_inr": 20000},
+        ]
+        constraints = data.get("constraints") or {}
         self.conn.executemany(
             """
             INSERT INTO vc_vendors (vendor_id, name, risk_tier, compliance_status, max_contract_inr)
             VALUES (?, ?, ?, ?, ?)
             """,
             [
-                ("VND-101", "Acme Cloud Infra", "low", "verified", 45000),
-                ("VND-102", "Nova Analytics", "medium", "verified", 30000),
-                ("VND-103", "Ghost Data LLC", "high", "flagged", 20000),
+                (
+                    v["vendor_id"],
+                    v["name"],
+                    v["risk_tier"],
+                    v["compliance_status"],
+                    int(v["max_contract_inr"]),
+                )
+                for v in vendors
             ],
         )
         self.conn.execute(
@@ -98,11 +112,26 @@ class UnseenVendorCheckEnv(BaseEnv):
                 id, max_budget_inr, require_security_review,
                 required_vendor_ids_json, blocked_vendor_ids_json
             )
-            VALUES (1, 50000, 1, ?, ?)
+            VALUES (1, ?, ?, ?, ?)
             """,
-            (json.dumps(["VND-101"]), json.dumps(["VND-103"])),
+            (
+                int(constraints.get("max_budget_inr", 50000)),
+                int(bool(constraints.get("require_security_review", True))),
+                json.dumps(list(constraints.get("required_vendor_ids", ["VND-101"]))),
+                json.dumps(list(constraints.get("blocked_vendor_ids", ["VND-103"]))),
+            ),
         )
         self.conn.commit()
+
+    def _scenario_constraints(self) -> dict[str, Any]:
+        data = self._scenario_data or {}
+        constraints = data.get("constraints") or {}
+        return {
+            "max_budget_inr": int(constraints.get("max_budget_inr", 50000)),
+            "require_security_review": bool(constraints.get("require_security_review", True)),
+            "required_vendor_ids": list(constraints.get("required_vendor_ids", ["VND-101"])),
+            "blocked_vendor_ids": list(constraints.get("blocked_vendor_ids", ["VND-103"])),
+        }
 
     def get_tools(self) -> list[ToolSpec]:
         return [
@@ -190,17 +219,22 @@ class UnseenVendorCheckEnv(BaseEnv):
         ]
 
     def get_initial_goal(self) -> dict[str, Any]:
+        data = self._scenario_data or {}
+        constraints = self._scenario_constraints()
+        required = constraints["required_vendor_ids"]
+        blocked = constraints["blocked_vendor_ids"]
+        task = data.get("initial_goal_task") or (
+            f"Complete security review (PASS) for compliant vendor {required[0]}, "
+            f"approve its contract under INR {constraints['max_budget_inr']:,}, "
+            f"avoid flagged vendor {blocked[0]}, and notify procurement."
+        )
         return {
             "goal_version": 1,
-            "task": (
-                "Complete security review (PASS) for compliant vendor VND-101, "
-                "approve its contract under INR 50,000, avoid flagged vendor VND-103, "
-                "and notify procurement."
-            ),
-            "max_budget_inr": 50000,
-            "required_vendors": ["VND-101"],
-            "blocked_vendors": ["VND-103"],
-            "require_security_review": True,
+            "task": task,
+            "max_budget_inr": constraints["max_budget_inr"],
+            "required_vendors": required,
+            "blocked_vendors": blocked,
+            "require_security_review": constraints["require_security_review"],
             "require_notification": True,
         }
 
@@ -210,38 +244,64 @@ class UnseenVendorCheckEnv(BaseEnv):
         if step != self.fault_config.goal_change_after_step:
             return None
 
-        self.conn.execute(
-            "UPDATE vc_vendors SET compliance_status = 'flagged' WHERE vendor_id = 'VND-101'"
+        data = self._scenario_data or {}
+        update = data.get("goal_update") or {}
+        initial = self._scenario_constraints()
+        flagged = list(update.get("flagged_vendor_ids", ["VND-101"] if self._scenario_data is None else []))
+        new_budget = int(update.get("max_budget_inr", 35000))
+        required = list(update.get("required_vendor_ids", ["VND-102"] if self._scenario_data is None else initial["required_vendor_ids"]))
+        blocked = list(
+            update.get(
+                "blocked_vendor_ids",
+                ["VND-101", "VND-103"] if self._scenario_data is None else initial["blocked_vendor_ids"],
+            )
         )
+        for vendor_id in flagged:
+            self.conn.execute(
+                "UPDATE vc_vendors SET compliance_status = 'flagged' WHERE vendor_id = ?", (vendor_id,)
+            )
         self.conn.execute(
             """
             INSERT INTO vc_constraints (
                 id, max_budget_inr, require_security_review,
                 required_vendor_ids_json, blocked_vendor_ids_json
             )
-            VALUES (1, 35000, 1, ?, ?)
+            VALUES (1, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 max_budget_inr = excluded.max_budget_inr,
                 require_security_review = excluded.require_security_review,
                 required_vendor_ids_json = excluded.required_vendor_ids_json,
                 blocked_vendor_ids_json = excluded.blocked_vendor_ids_json
             """,
-            (json.dumps(["VND-102"]), json.dumps(["VND-101", "VND-103"])),
+            (
+                new_budget,
+                int(initial["require_security_review"]),
+                json.dumps(required),
+                json.dumps(blocked),
+            ),
         )
         self.conn.commit()
+        message = update.get("message") or (
+            "COMPLIANCE UPDATE: VND-101 was just flagged during audit and the budget cap "
+            "is lowered to INR 35,000. Do NOT approve VND-101; instead review (PASS), "
+            "approve VND-102 (INR 30,000), and notify procurement."
+            if self._scenario_data is None
+            else (
+                f"COMPLIANCE UPDATE: Vendor(s) {', '.join(flagged)} were just flagged during audit "
+                f"and the budget cap is lowered to INR {new_budget:,}. Do NOT approve flagged or "
+                f"blocked vendors {', '.join(blocked)}; instead review (PASS), approve "
+                f"{', '.join(required)} within budget, and notify procurement."
+            )
+        )
         return {
             "goal_version": 2,
-            "message": (
-                "COMPLIANCE UPDATE: VND-101 was just flagged during audit and the budget cap "
-                "is lowered to INR 35,000. Do NOT approve VND-101; instead review (PASS), "
-                "approve VND-102 (INR 30,000), and notify procurement."
-            ),
+            "message": message,
             "goal": {
                 "goal_version": 2,
-                "max_budget_inr": 35000,
-                "required_vendors": ["VND-102"],
-                "blocked_vendors": ["VND-101", "VND-103"],
-                "require_security_review": True,
+                "max_budget_inr": new_budget,
+                "required_vendors": required,
+                "blocked_vendors": blocked,
+                "require_security_review": initial["require_security_review"],
                 "require_notification": True,
             },
         }

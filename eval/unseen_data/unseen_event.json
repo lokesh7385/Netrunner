@@ -1,0 +1,26 @@
+{
+  "env_name": "event_coordinator",
+  "scenario_name": "unseen_event",
+  "event_date": "2027-02-08",
+  "budget_cap_inr": 60000,
+  "halls": [
+    {"hall_id": "HALL-N1", "name": "Thistle Court", "capacity": 90, "price_inr": 38000},
+    {"hall_id": "HALL-N2", "name": "Foundry Loft", "capacity": 180, "price_inr": 52000},
+    {"hall_id": "HALL-N3", "name": "Aurora Dome", "capacity": 320, "price_inr": 72000}
+  ],
+  "speakers": [
+    {"speaker_id": "SPK-Z1", "name": "Priya Nair", "topic": "Streaming Inference at Scale", "status": "confirmed"},
+    {"speaker_id": "SPK-Z2", "name": "Tomas Klein", "topic": "Edge Case Auditing", "status": "confirmed"},
+    {"speaker_id": "SPK-Z3", "name": "Aisha Bello", "topic": "Model Risk Registers", "status": "pending"}
+  ],
+  "required_speaker_ids": ["SPK-Z1", "SPK-Z2"],
+  "initial_goal_task": "Reserve one hall under the ₹60,000 budget for 2027-02-08, add it to the calendar, and invite all confirmed speakers (SPK-Z1, SPK-Z2).",
+  "goal_update": {
+    "event_date": "2027-02-19",
+    "budget_cap_inr": 42000,
+    "cancelled_speaker_ids": ["SPK-Z2"],
+    "required_speaker_ids": ["SPK-Z1"],
+    "hall_capacity_updates": {"HALL-N1": 65, "HALL-N3": 250},
+    "message": "URGENT UPDATE: Speaker SPK-Z2 cancelled, the event date moves to 2027-02-19, and the budget cap is lowered to ₹42,000. Only invite SPK-Z1 and ensure the active booked hall is <= ₹42,000 on 2027-02-19 (if an over-budget or wrong-date hall is already booked, call cancel_booking before booking a cheaper hall). Note HALL-N1 capacity was reduced to 65."
+  }
+}

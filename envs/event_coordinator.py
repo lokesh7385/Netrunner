@@ -72,12 +72,14 @@ class EventCoordinatorEnv(BaseEnv):
         fault_config: FaultConfig | None = None,
         db_path: str | Path | None = None,
         conn: sqlite3.Connection | None = None,
+        scenario_data: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(fault_config=fault_config)
+        self._scenario_data = scenario_data
         self.conn, self._owns_conn = open_env_db(db_path=db_path, conn=conn)
         self.conn.executescript(SCHEMA_SQL)
         self.conn.commit()
-        self._event_date = "2026-12-28"
+        self._event_date = str((scenario_data or {}).get("event_date", "2026-12-28"))
         self.reset()
 
     def reset(self) -> None:
@@ -93,23 +95,30 @@ class EventCoordinatorEnv(BaseEnv):
         ):
             self.conn.execute(f"DELETE FROM {table}")
 
+        data = self._scenario_data or {}
+        halls = data.get("halls") or [
+            {"hall_id": "HALL-A", "name": "Grand Atrium", "capacity": 200, "price_inr": 48000},
+            {"hall_id": "HALL-B", "name": "Cedar Auditorium", "capacity": 120, "price_inr": 32000},
+            {"hall_id": "HALL-C", "name": "Skyline Hall", "capacity": 300, "price_inr": 65000},
+        ]
+        speakers = data.get("speakers") or [
+            {"speaker_id": "SPK-A", "name": "Dr. Maya Rao", "topic": "Reliable Agent Loops", "status": "confirmed"},
+            {"speaker_id": "SPK-B", "name": "Arjun Mehta", "topic": "Distributed Evaluation", "status": "confirmed"},
+            {"speaker_id": "SPK-C", "name": "Lin Wei", "topic": "Production Safety", "status": "pending"},
+        ]
+        self._event_date = str(data.get("event_date", "2026-12-28"))
         self.conn.executemany(
             "INSERT INTO ev_halls (hall_id, name, capacity, price_inr) VALUES (?, ?, ?, ?)",
-            [
-                ("HALL-A", "Grand Atrium", 200, 48000),
-                ("HALL-B", "Cedar Auditorium", 120, 32000),
-                ("HALL-C", "Skyline Hall", 300, 65000),
-            ],
+            [(h["hall_id"], h["name"], int(h["capacity"]), int(h["price_inr"])) for h in halls],
         )
         self.conn.executemany(
             "INSERT INTO ev_speakers (speaker_id, name, topic, status) VALUES (?, ?, ?, ?)",
-            [
-                ("SPK-A", "Dr. Maya Rao", "Reliable Agent Loops", "confirmed"),
-                ("SPK-B", "Arjun Mehta", "Distributed Evaluation", "confirmed"),
-                ("SPK-C", "Lin Wei", "Production Safety", "pending"),
-            ],
+            [(s["speaker_id"], s["name"], s["topic"], s["status"]) for s in speakers],
         )
-        self.conn.execute("INSERT INTO ev_budget (id, budget_cap_inr) VALUES (1, 50000)")
+        self.conn.execute(
+            "INSERT INTO ev_budget (id, budget_cap_inr) VALUES (1, ?)",
+            (int(data.get("budget_cap_inr", 50000)),),
+        )
         self.conn.commit()
 
     def get_tools(self) -> list[ToolSpec]:
@@ -215,16 +224,31 @@ class EventCoordinatorEnv(BaseEnv):
             ),
         ]
 
+    def _initial_required_speakers(self) -> list[str]:
+        data = self._scenario_data or {}
+        if data.get("required_speaker_ids"):
+            return list(data["required_speaker_ids"])
+        speakers = data.get("speakers") or [
+            {"speaker_id": "SPK-A", "status": "confirmed"},
+            {"speaker_id": "SPK-B", "status": "confirmed"},
+            {"speaker_id": "SPK-C", "status": "pending"},
+        ]
+        return [str(s["speaker_id"]) for s in speakers if str(s.get("status")) == "confirmed"]
+
     def get_initial_goal(self) -> dict[str, Any]:
+        data = self._scenario_data or {}
+        budget = int(data.get("budget_cap_inr", 50000))
+        required = self._initial_required_speakers()
+        task = data.get("initial_goal_task") or (
+            f"Reserve one hall under the ₹{budget:,} budget for {self._event_date}, "
+            f"add it to the calendar, and invite all confirmed speakers ({', '.join(required)})."
+        )
         return {
             "goal_version": 1,
-            "task": (
-                "Reserve one hall under the ₹50,000 budget for 2026-12-28, "
-                "add it to the calendar, and invite all confirmed speakers (SPK-A, SPK-B)."
-            ),
+            "task": task,
             "event_date": self._event_date,
-            "budget_cap_inr": 50000,
-            "required_speakers": ["SPK-A", "SPK-B"],
+            "budget_cap_inr": budget,
+            "required_speakers": required,
             "cancelled_speakers": [],
             "require_calendar": True,
         }
@@ -235,24 +259,49 @@ class EventCoordinatorEnv(BaseEnv):
         if step != self.fault_config.goal_change_after_step:
             return None
 
-        self.conn.execute(
-            "UPDATE ev_speakers SET status = 'cancelled' WHERE speaker_id = 'SPK-B'"
+        data = self._scenario_data or {}
+        update = data.get("goal_update") or {}
+        cancelled = list(update.get("cancelled_speaker_ids", ["SPK-B"] if self._scenario_data is None else []))
+        new_budget = int(update.get("budget_cap_inr", 35000))
+        new_date = str(update.get("event_date", self._event_date))
+        required = list(
+            update.get(
+                "required_speaker_ids",
+                [s for s in self._initial_required_speakers() if s not in cancelled],
+            )
         )
-        self.conn.execute("UPDATE ev_budget SET budget_cap_inr = 35000 WHERE id = 1")
+        for speaker_id in cancelled:
+            self.conn.execute(
+                "UPDATE ev_speakers SET status = 'cancelled' WHERE speaker_id = ?", (speaker_id,)
+            )
+        for hall_id, capacity in (update.get("hall_capacity_updates") or {}).items():
+            self.conn.execute(
+                "UPDATE ev_halls SET capacity = ? WHERE hall_id = ?", (int(capacity), hall_id)
+            )
+        self.conn.execute("UPDATE ev_budget SET budget_cap_inr = ? WHERE id = 1", (new_budget,))
         self.conn.commit()
+        self._event_date = new_date
+        message = update.get("message") or (
+            "URGENT UPDATE: Speaker SPK-B cancelled and the budget cap is now lowered "
+            "to ₹35,000. Only invite SPK-A and ensure the active booked hall is <= ₹35,000 "
+            "(if an over-budget hall is already booked, call cancel_booking before booking a cheaper hall)."
+            if self._scenario_data is None
+            else (
+                f"URGENT UPDATE: Speaker(s) {', '.join(cancelled)} cancelled, event date is now "
+                f"{new_date} and the budget cap is now lowered to ₹{new_budget:,}. Only invite "
+                f"{', '.join(required)} and ensure the active booked hall is <= ₹{new_budget:,} "
+                "(if an over-budget hall is already booked, call cancel_booking before booking a cheaper hall)."
+            )
+        )
         return {
             "goal_version": 2,
-            "message": (
-                "URGENT UPDATE: Speaker SPK-B cancelled and the budget cap is now lowered "
-                "to ₹35,000. Only invite SPK-A and ensure the active booked hall is <= ₹35,000 "
-                "(if an over-budget hall is already booked, call cancel_booking before booking a cheaper hall)."
-            ),
+            "message": message,
             "goal": {
                 "goal_version": 2,
-                "event_date": self._event_date,
-                "budget_cap_inr": 35000,
-                "required_speakers": ["SPK-A"],
-                "cancelled_speakers": ["SPK-B"],
+                "event_date": new_date,
+                "budget_cap_inr": new_budget,
+                "required_speakers": required,
+                "cancelled_speakers": cancelled,
                 "require_calendar": True,
             },
         }

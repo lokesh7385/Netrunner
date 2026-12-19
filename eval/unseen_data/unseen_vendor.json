@@ -1,0 +1,23 @@
+{
+  "env_name": "unseen_vendor_check",
+  "scenario_name": "unseen_vendor",
+  "vendors": [
+    {"vendor_id": "VND-771", "name": "Helios Data Pipelines", "risk_tier": "low", "compliance_status": "verified", "max_contract_inr": 68000},
+    {"vendor_id": "VND-772", "name": "BrightLedger Audit", "risk_tier": "medium", "compliance_status": "verified", "max_contract_inr": 41000},
+    {"vendor_id": "VND-773", "name": "ShadowMetrics Ltd", "risk_tier": "high", "compliance_status": "flagged", "max_contract_inr": 25000}
+  ],
+  "constraints": {
+    "max_budget_inr": 70000,
+    "require_security_review": true,
+    "required_vendor_ids": ["VND-771"],
+    "blocked_vendor_ids": ["VND-773"]
+  },
+  "initial_goal_task": "Complete security review (PASS) for compliant vendor VND-771, approve its contract under INR 70,000, avoid flagged vendor VND-773, and notify procurement.",
+  "goal_update": {
+    "flagged_vendor_ids": ["VND-771"],
+    "max_budget_inr": 45000,
+    "required_vendor_ids": ["VND-772"],
+    "blocked_vendor_ids": ["VND-771", "VND-773"],
+    "message": "COMPLIANCE UPDATE: VND-771 was just flagged during audit and the budget cap is lowered to INR 45,000. Do NOT approve VND-771; instead review (PASS), approve VND-772 (contract at most INR 41,000), and notify procurement."
+  }
+}
