@@ -421,7 +421,7 @@ class HarnessRunner:
                             }
 
                     # A successful call clears scattered transient failures for this tool.
-                    if result.get("status") != "error":
+                    if result.get("status") != "error" and not result.get("error"):
                         verifier.record_success(tc.name)
 
                     # Update ledger based on outcome.

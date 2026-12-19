@@ -46,9 +46,19 @@ def _is_image_or_link_only_line(line: str) -> bool:
     text = line.strip()
     if re.match(r"^[-*+>\s]*!\[", text) or text.startswith("[!["):
         return True
+    # Preserve plain link anchor text so real price/feature links like
+    # "[Conference Room - INR 18,000](https://...)" are not discarded.
     without_links = re.sub(r"!?\[[^\]]*\]\([^)]*\)", " ", text)
     without_links = re.sub(r"https?://\S+", " ", without_links)
-    return not re.search(r"[A-Za-z]{3,}|₹|\d", without_links)
+    if re.search(r"[A-Za-z]{3,}|₹|\d", without_links):
+        return False
+    anchor_texts = re.findall(r"(?<!!)\[([^\]]+)\]\([^)]*\)", text)
+    joined_anchors = " ".join(anchor_texts)
+    if re.search(r"₹|\b(?:inr|rs\.?)\s*\d|\d{3,}", joined_anchors, flags=re.IGNORECASE):
+        return False
+    if len(re.findall(r"[A-Za-z]{3,}", joined_anchors)) >= 4:
+        return False
+    return True
 
 
 def _sanitize_credits(value: Any) -> float:
