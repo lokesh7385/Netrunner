@@ -43,7 +43,7 @@ ERROR_INTERNAL_500 = {
 def _normalize_for_hash(value: Any) -> Any:
     """Normalize strings, dicts, lists, and integral floats for canonical hashing."""
     if isinstance(value, str):
-        return " ".join(unicodedata.normalize("NFC", value).strip().split())
+        return " ".join(unicodedata.normalize("NFKC", value).casefold().strip().split())
     if isinstance(value, bool) or value is None:
         return value
     if isinstance(value, float):
@@ -55,10 +55,17 @@ def _normalize_for_hash(value: Any) -> Any:
     return value
 
 
-def canonical_args_hash(arguments: dict[str, Any]) -> str:
+def canonical_args_hash(
+    arguments: dict[str, Any],
+    idempotency_fields: list[str] | None = None,
+) -> str:
     """Compute a stable SHA-256 hash of canonicalized tool arguments."""
+    if idempotency_fields:
+        payload: dict[str, Any] = {k: arguments.get(k) for k in idempotency_fields}
+    else:
+        payload = arguments
     canonical = json.dumps(
-        _normalize_for_hash(arguments),
+        _normalize_for_hash(payload),
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
@@ -186,6 +193,8 @@ class FaultInjector(BaseEnv):
     def _eligible_for_timeout(self, name: str, is_mutating: bool) -> bool:
         if self.fault_config.timeout_after_write <= 0.0:
             return False
+        if name in self._timeout_fired_once:
+            return False
         if self.fault_config.timeout_tools is not None:
             return name in self.fault_config.timeout_tools
         return is_mutating
@@ -194,7 +203,10 @@ class FaultInjector(BaseEnv):
         """Run a tool through deterministic 500, timeout-after-write, and stale-read faults."""
         spec = self._tool_map.get(name)
         is_mutating = bool(spec.is_mutating) if spec is not None else False
-        args_hash = canonical_args_hash(arguments or {})
+        args_hash = canonical_args_hash(
+            arguments or {},
+            idempotency_fields=spec.idempotency_fields if spec is not None else None,
+        )
 
         # 1. Serve stale snapshot once for designated read tools after a write.
         if (
@@ -224,16 +236,19 @@ class FaultInjector(BaseEnv):
         # 4. Execute real tool against SQLite (so timeout-after-write truly commits!).
         result = self.env.execute_tool(name, arguments or {})
 
+        is_failed = isinstance(result, dict) and (
+            result.get("status") == "error" or bool(result.get("error"))
+        )
         is_duplicate = False
-        if is_mutating:
+        if is_mutating and not is_failed:
             key = (name, args_hash)
             if key in self._seen_mutating_hashes:
                 is_duplicate = True
             else:
                 self._seen_mutating_hashes.add(key)
 
-        # 5. Timeout AFTER write commits.
-        if self._eligible_for_timeout(name, is_mutating):
+        # 5. Timeout AFTER write commits (never mask failed writes with 504).
+        if not is_failed and self._eligible_for_timeout(name, is_mutating):
             should_timeout = self.rng.random() < self.fault_config.timeout_after_write
             if should_timeout:
                 self._timeout_fired_once.add(name)

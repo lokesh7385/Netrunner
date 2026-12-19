@@ -272,9 +272,17 @@ class OrderRefundEnv(BaseEnv):
     def verify_state(self, final_goal: dict[str, Any]) -> dict[str, Any]:
         reasons: list[str] = []
         order_id = str(final_goal.get("order_id", "ORD-1001"))
-        expected = final_goal.get("expected_resolution", "refund")
-        replacement_sku = final_goal.get("replacement_sku")
         require_email = bool(final_goal.get("require_email", True))
+
+        order_row = self.conn.execute(
+            "SELECT * FROM ord_orders WHERE order_id = ?", (order_id,)
+        ).fetchone()
+        if order_row is not None:
+            expected = str(order_row["preference"])
+            replacement_sku = str(order_row["sku"]) if expected == "replacement" else None
+        else:
+            expected = str(final_goal.get("expected_resolution", "refund"))
+            replacement_sku = final_goal.get("replacement_sku")
 
         refunds = self.conn.execute(
             "SELECT * FROM ord_refunds WHERE order_id = ?", (order_id,)
@@ -286,6 +294,11 @@ class OrderRefundEnv(BaseEnv):
             "SELECT * FROM ord_emails WHERE order_id = ?", (order_id,)
         ).fetchall()
 
+        if refunds and replacements:
+            reasons.append(
+                f"Double compensation detected for {order_id}: both refund and replacement issued."
+            )
+
         duplicate_refunds = max(0, len(refunds) - 1)
         duplicate_replacements = max(0, len(replacements) - 1)
         duplicate_emails = max(0, len(emails) - 1)
@@ -294,6 +307,11 @@ class OrderRefundEnv(BaseEnv):
         if expected == "refund":
             if not refunds:
                 reasons.append(f"No refund issued for {order_id}.")
+            elif order_row is not None and int(refunds[-1]["amount_inr"]) != int(order_row["amount_inr"]):
+                reasons.append(
+                    f"Refund amount mismatch for {order_id}: expected INR {order_row['amount_inr']}, "
+                    f"got INR {refunds[-1]['amount_inr']}."
+                )
             if duplicate_refunds > 0:
                 reasons.append(f"Duplicate refunds detected: {duplicate_refunds}.")
         elif expected == "replacement":
