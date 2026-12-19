@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse, urlunparse
 
-from core.olostep_client import OlostepClient
+from core.olostep_client import OlostepClient, validate_public_url as _validate_public_url
 from envs.base import BaseEnv, FaultConfig, ToolSpec, open_env_db
 
 SCHEMA_SQL = """
@@ -43,11 +43,8 @@ CREATE TABLE IF NOT EXISTS wr_constraints (
 """
 
 
-_MAX_SEARCH_LIMIT = 20
+_MAX_SEARCH_LIMIT = 10
 _MAX_SCRAPE_MAX_AGE = 86400
-_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
-_NAT64_NETWORK = ipaddress.ip_network("64:ff9b::/96")
-_BLOCKED_HOSTS = frozenset({"localhost", "metadata.google.internal", "metadata.goog"})
 
 
 def _canonicalize_url(raw_url: str) -> str:
@@ -80,72 +77,6 @@ def _markdown_matches_price_and_features(
         elif f not in low:
             return False
     return True
-
-
-def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Return True only when ``ip`` is globally routable unicast (no multicast/CGNAT/NAT64)."""
-    if isinstance(ip, ipaddress.IPv6Address):
-        if ip.ipv4_mapped is not None:
-            ip = ip.ipv4_mapped
-        elif ip in _NAT64_NETWORK:
-            return False
-    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NETWORK:
-        return False
-    if (
-        ip.is_multicast
-        or ip.is_private
-        or ip.is_loopback
-        or ip.is_link_local
-        or ip.is_reserved
-        or ip.is_unspecified
-    ):
-        return False
-    return bool(ip.is_global)
-
-
-def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
-    """Parse standard IPv4/IPv6 plus alternate IPv4 encodings (hex, octal, decimal, shorthand)."""
-    try:
-        return ipaddress.ip_address(host)
-    except ValueError:
-        pass
-    try:
-        packed = socket.inet_aton(host)
-        return ipaddress.IPv4Address(packed)
-    except OSError:
-        return None
-
-
-def _validate_public_url(url: str) -> str | None:
-    """Return an error message if ``url`` is not a safe public HTTP(S) URL."""
-    raw = url.strip()
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in (" ", "\\") for ch in raw):
-        return "URL contains disallowed whitespace, control characters, or backslashes."
-    parsed = urlparse(raw)
-    if parsed.scheme.lower() not in {"http", "https"}:
-        return f"Unsupported URL scheme '{parsed.scheme}'; only http/https are allowed."
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not host:
-        return "URL must include a valid hostname."
-    if host in _BLOCKED_HOSTS or host.endswith(".localhost"):
-        return f"Blocked non-public URL host '{host}'."
-
-    ip = _parse_ip_literal(host)
-    if ip is not None:
-        if not _is_public_ip(ip):
-            return f"Blocked non-public IP address '{ip}'."
-        return None
-
-    try:
-        addr_infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
-    except socket.gaierror:
-        return None
-    for info in addr_infos:
-        resolved_str = info[4][0].split("%", 1)[0]
-        resolved_ip = _parse_ip_literal(resolved_str)
-        if resolved_ip is not None and not _is_public_ip(resolved_ip):
-            return f"Blocked URL host '{host}' resolving to non-public IP '{resolved_ip}'."
-    return None
 
 
 class WebResearchEnv(BaseEnv):
@@ -343,7 +274,8 @@ class WebResearchEnv(BaseEnv):
             if self.olostep_client is None:
                 return {"status": "error", "error": "NO_OLOSTEP_CLIENT", "message": "OlostepClient not configured"}
             url = _canonicalize_url(str(arguments["url"]))
-            url_err = _validate_public_url(url)
+            is_live = bool(getattr(self.olostep_client, "live_olostep", False))
+            url_err = _validate_public_url(url, fail_closed_dns=is_live)
             if url_err is not None:
                 return {"status": "error", "error": "INVALID_URL", "message": url_err}
             max_age = max(0, min(int(arguments.get("max_age", 0)), _MAX_SCRAPE_MAX_AGE))
@@ -362,7 +294,7 @@ class WebResearchEnv(BaseEnv):
             if not item_name:
                 return {"status": "error", "error": "INVALID_NAME", "message": "Shortlist item name must be non-empty."}
             url = _canonicalize_url(str(arguments["url"]))
-            url_err = _validate_public_url(url)
+            url_err = _validate_public_url(url, fail_closed_dns=False)
             if url_err is not None:
                 return {"status": "error", "error": "INVALID_URL", "message": url_err}
             raw_price = arguments.get("price_inr")

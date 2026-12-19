@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import math
+import os
 import re
 import sqlite3
 from dataclasses import asdict, dataclass
@@ -12,18 +14,64 @@ from pathlib import Path
 from typing import Any, Literal
 
 _SECRET_PATTERN = re.compile(
-    r"(?:AIza[0-9A-Za-z_-]{16,}|AQ\.[0-9A-Za-z_-]{16,}|sk-[0-9A-Za-z_-]{16,}|nvapi-[0-9A-Za-z_-]{16,}|olostep_[0-9A-Za-z_-]{12,})"
+    r"(?:"
+    r"AIza[0-9A-Za-z_-]{16,}"
+    r"|AQ\.[0-9A-Za-z_-]{16,}"
+    r"|sk-[0-9A-Za-z_-]{16,}"
+    r"|nvapi-[0-9A-Za-z_-]{16,}"
+    r"|olostep_[0-9A-Za-z_-]{12,}"
+    r"|ghp_[0-9A-Za-z]{20,}"
+    r"|glpat-[0-9A-Za-z_-]{16,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r")"
 )
+_AUTH_HEADER_PATTERN = re.compile(
+    r"(?i)(Authorization\s*:\s*)(?:Bearer\s+)?[^\s\"',;]+"
+)
+_BEARER_PATTERN = re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}")
+_QUERY_KEY_PATTERN = re.compile(
+    r"(?i)([?&](?:api_?key|access_?token|token|key)=)[^&\s\"']+"
+)
+_SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
+_SQLITE_INT64_MIN = -(2**63)
+_SQLITE_INT64_MAX = 2**63 - 1
+
+
+def _clamp_int64(value: Any, default: int = 0) -> int:
+    try:
+        num = int(value)
+    except (TypeError, ValueError):
+        return default
+    if num < _SQLITE_INT64_MIN:
+        return _SQLITE_INT64_MIN
+    if num > _SQLITE_INT64_MAX:
+        return _SQLITE_INT64_MAX
+    return num
+
+
+def _chmod_private(path: Path) -> None:
+    """Best-effort chmod 0o600 for newly created log/DB files."""
+    try:
+        if path.exists():
+            os.chmod(path, 0o600)
+    except OSError:
+        pass
 
 
 def redact_secrets(value: Any) -> Any:
-    """Recursively redact API key patterns from strings, lists, and dicts before logging."""
+    """Recursively redact API keys, Bearer/Authorization headers, and key query params."""
     if isinstance(value, str):
-        return _SECRET_PATTERN.sub("[REDACTED_KEY]", value)
+        out = _SECRET_PATTERN.sub("[REDACTED_KEY]", value)
+        out = _AUTH_HEADER_PATTERN.sub(r"\1[REDACTED_KEY]", out)
+        out = _BEARER_PATTERN.sub(r"\1[REDACTED_KEY]", out)
+        out = _QUERY_KEY_PATTERN.sub(r"\1[REDACTED_KEY]", out)
+        return out
     if isinstance(value, dict):
         return {k: redact_secrets(v) for k, v in value.items()}
     if isinstance(value, list):
         return [redact_secrets(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(redact_secrets(item) for item in value)
     return value
 
 RunnerType = Literal["baseline", "harness"]
@@ -135,6 +183,7 @@ class TrialLogger:
                     )
         finally:
             conn.close()
+        _chmod_private(self.db_path)
 
     def log(self, result: TrialResult) -> None:
         """Upsert a trial into trials.db first, then append validated redacted JSON to trials.jsonl."""
@@ -142,7 +191,7 @@ class TrialLogger:
             raise ValueError(
                 f"Invalid runner {result.runner!r}; expected 'baseline' or 'harness'."
             )
-        if not result.run_id or any(tok in result.run_id for tok in ("..", "/", "\\", "\x00")):
+        if not result.run_id or not _SAFE_RUN_ID_RE.match(result.run_id) or ".." in result.run_id:
             raise ValueError(f"Unsafe run_id {result.run_id!r}.")
 
         credits = float(result.olostep_credits_used)
@@ -151,6 +200,11 @@ class TrialLogger:
         latency = float(result.latency_s)
         if not math.isfinite(latency) or latency < 0.0:
             latency = 0.0
+
+        seed_val = _clamp_int64(result.seed)
+        dup_val = _clamp_int64(result.duplicate_actions)
+        calls_val = _clamp_int64(result.tool_calls)
+        tokens_val = _clamp_int64(result.tokens_used)
 
         goal_change_adapted = (
             None
@@ -163,6 +217,10 @@ class TrialLogger:
         safe_fault_config = redact_secrets(result.fault_config)
 
         record = asdict(result)
+        record["seed"] = seed_val
+        record["duplicate_actions"] = dup_val
+        record["tool_calls"] = calls_val
+        record["tokens_used"] = tokens_val
         record["reasons"] = safe_reasons
         record["trace"] = safe_trace
         record["fault_config"] = safe_fault_config
@@ -180,12 +238,12 @@ class TrialLogger:
                         result.timestamp,
                         result.runner,
                         result.env_name,
-                        int(result.seed),
+                        seed_val,
                         int(bool(result.passed)),
                         json.dumps(safe_reasons, ensure_ascii=False, allow_nan=False),
-                        int(result.duplicate_actions),
-                        int(result.tool_calls),
-                        int(result.tokens_used),
+                        dup_val,
+                        calls_val,
+                        tokens_val,
                         credits,
                         goal_change_adapted,
                         json.dumps(safe_trace, ensure_ascii=False, allow_nan=False),
@@ -198,8 +256,16 @@ class TrialLogger:
         finally:
             conn.close()
 
+        is_new_jsonl = not self.jsonl_path.exists()
         with self.jsonl_path.open("a", encoding="utf-8") as fh:
-            fh.write(serialized_line + "\n")
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            try:
+                fh.write(serialized_line + "\n")
+                fh.flush()
+            finally:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+        if is_new_jsonl:
+            _chmod_private(self.jsonl_path)
 
     def load_all(
         self,

@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import math
 import re
+import secrets
+import socket
 import sqlite3
+import unicodedata
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from core.config import Settings
 from core.db import get_connection
@@ -41,22 +46,155 @@ _SCRAPE_KEYWORD_CLASSES: tuple[tuple[str, ...], ...] = (_PRICE_KEYWORDS, _FEATUR
 _SCRAPE_KEYWORDS = _PRICE_KEYWORDS + _FEATURE_KEYWORDS
 
 
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+_NAT64_NETWORK = ipaddress.ip_network("64:ff9b::/96")
+_BLOCKED_HOSTS = frozenset({"localhost", "metadata.google.internal", "metadata.goog"})
+
+
+def _strip_cf_chars(text: str) -> str:
+    """Remove Unicode format/bidi/zero-width characters (category Cf)."""
+    return "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+
+
+def _wrap_untrusted_web_data(text: str) -> str:
+    """Wrap scraped external content in per-call untrusted-data boundary markers."""
+    cleaned = _strip_cf_chars(text or "")
+    nonce = secrets.token_hex(8)
+    start = f"<<<UNTRUSTED_WEB_DATA:{nonce}>>>"
+    end = f"<<<END_UNTRUSTED_WEB_DATA:{nonce}>>>"
+    return f"{start}\n{cleaned}\n{end}"
+
+
+def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True only when ``ip`` is globally routable unicast (no multicast/CGNAT/NAT64)."""
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip in _NAT64_NETWORK:
+            return False
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NETWORK:
+        return False
+    if (
+        ip.is_multicast
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_unspecified
+    ):
+        return False
+    return bool(ip.is_global)
+
+
+def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse standard IPv4/IPv6 plus alternate IPv4 encodings (hex, octal, decimal, shorthand)."""
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    try:
+        packed = socket.inet_aton(host)
+        return ipaddress.IPv4Address(packed)
+    except OSError:
+        return None
+
+
+def validate_public_url(url: str, *, fail_closed_dns: bool = True) -> str | None:
+    """Return an error message if ``url`` is not a safe public HTTP(S) URL.
+
+    Blocks non-http(s) schemes, embedded ``user:pass@`` userinfo, disallowed
+    control/whitespace/backslash chars, loopback/private/link-local/metadata IPs,
+    and (when ``fail_closed_dns=True``) hostnames that fail DNS resolution.
+    """
+    raw = str(url or "").strip()
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in (" ", "\\") for ch in raw):
+        return "URL contains disallowed whitespace, control characters, or backslashes."
+    parsed = urlparse(raw)
+    if parsed.scheme.lower() not in {"http", "https"}:
+        return f"Unsupported URL scheme '{parsed.scheme}'; only http/https are allowed."
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+        return "URL userinfo (username:password@) is disallowed."
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return "URL must include a valid hostname."
+    if host in _BLOCKED_HOSTS or host.endswith(".localhost"):
+        return f"Blocked non-public URL host '{host}'."
+
+    ip = _parse_ip_literal(host)
+    if ip is not None:
+        if not _is_public_ip(ip):
+            return f"Blocked non-public IP address '{ip}'."
+        return None
+
+    try:
+        addr_infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        if fail_closed_dns:
+            return f"DNS resolution failed for host '{host}' (failing closed)."
+        return None
+    for info in addr_infos:
+        resolved_str = info[4][0].split("%", 1)[0]
+        resolved_ip = _parse_ip_literal(resolved_str)
+        if resolved_ip is not None and not _is_public_ip(resolved_ip):
+            return f"Blocked URL host '{host}' resolving to non-public IP '{resolved_ip}'."
+    return None
+
+
+_validate_public_url = validate_public_url
+
+
 def _is_image_or_link_only_line(line: str) -> bool:
-    """Return True for markdown image lines and link-only nav/boilerplate lines."""
+    """Return True for markdown image lines and link-only nav/boilerplate lines (linear-time)."""
     text = line.strip()
-    if re.match(r"^[-*+>\s]*!\[", text) or text.startswith("[!["):
+    stripped_prefix = text.lstrip("-*+> \t")
+    if stripped_prefix.startswith("![") or text.startswith("[!["):
         return True
-    # Preserve plain link anchor text so real price/feature links like
-    # "[Conference Room - INR 18,000](https://...)" are not discarded.
-    without_links = re.sub(r"!?\[[^\]]*\]\([^)]*\)", " ", text)
-    without_links = re.sub(r"https?://\S+", " ", without_links)
-    if re.search(r"[A-Za-z]{3,}|₹|\d", without_links):
+
+    # Single-pass linear scanner extracting non-link text and markdown link anchor texts.
+    outside_parts: list[str] = []
+    anchor_parts: list[str] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        if text[i] == "[" or (text[i] == "!" and i + 1 < n and text[i + 1] == "["):
+            is_img = text[i] == "!"
+            label_start = i + 2 if is_img else i + 1
+            label_end = text.find("]", label_start)
+            if label_end != -1 and label_end + 1 < n and text[label_end + 1] == "(":
+                url_end = text.find(")", label_end + 2)
+                if url_end != -1:
+                    if not is_img:
+                        anchor_parts.append(text[label_start:label_end])
+                    outside_parts.append(" ")
+                    i = url_end + 1
+                    continue
+        outside_parts.append(text[i])
+        i += 1
+
+    without_links = " ".join(
+        tok
+        for tok in "".join(outside_parts).split()
+        if not tok.startswith(("http://", "https://"))
+    )
+    if "₹" in without_links or any(ch.isdigit() for ch in without_links):
         return False
-    anchor_texts = re.findall(r"(?<!!)\[([^\]]+)\]\([^)]*\)", text)
-    joined_anchors = " ".join(anchor_texts)
-    if re.search(r"₹|\b(?:inr|rs\.?)\s*\d|\d{3,}", joined_anchors, flags=re.IGNORECASE):
+    alpha_run = 0
+    for ch in without_links:
+        if ("A" <= ch <= "Z") or ("a" <= ch <= "z"):
+            alpha_run += 1
+            if alpha_run >= 3:
+                return False
+        else:
+            alpha_run = 0
+
+    joined_anchors = " ".join(anchor_parts)
+    low_anchors = joined_anchors.lower()
+    if "₹" in joined_anchors:
         return False
-    if len(re.findall(r"[A-Za-z]{3,}", joined_anchors)) >= 4:
+    if re.search(r"\b(?:inr|rs\.?)\s*\d|\d{3,}", low_anchors):
+        return False
+    word_count = sum(1 for tok in joined_anchors.split() if sum(ch.isalpha() for ch in tok) >= 3)
+    if word_count >= 4:
         return False
     return True
 
@@ -254,7 +392,12 @@ class OlostepClient:
 
     def web_search(self, query: str, limit: int = 5) -> dict[str, Any]:
         """Search the web via Olostep (cache-first) and return links plus ``credits_consumed``."""
-        params = {"query": query, "limit": int(limit)}
+        try:
+            raw_limit = int(limit)
+        except (TypeError, ValueError):
+            raw_limit = 5
+        clamped_limit = max(1, min(10, raw_limit))
+        params = {"query": _strip_cf_chars(str(query)), "limit": clamped_limit}
         cache_key = _make_cache_key("web_search", params)
 
         cached = self._read_cache(cache_key)
@@ -263,13 +406,13 @@ class OlostepClient:
 
         if not self.live_olostep:
             raise KeyError(
-                f"No cached Olostep web_search response for query={query!r}, limit={limit}. "
+                f"No cached Olostep web_search response for query={query!r}, limit={clamped_limit}. "
                 "Run once with live_olostep=True to populate the cache."
             )
 
-        result = self._get_live_client().searches.create(query=query, limit=limit)
+        result = self._get_live_client().searches.create(query=params["query"], limit=clamped_limit)
         payload = {
-            "query": query,
+            "query": params["query"],
             "links": _normalize_links(getattr(result, "links", None)),
             "credits_consumed": _sanitize_credits(getattr(result, "credits_consumed", 0.0)),
             "cached": False,
@@ -281,9 +424,14 @@ class OlostepClient:
         """Scrape a URL as clean markdown via Olostep (cache-first) with smart truncation.
 
         Full raw markdown is stored in ``olostep_cache``; the returned ``markdown``
-        keeps the first 1,500 chars plus price/amenity keyword lines up to ``max_chars``.
+        strips Unicode ``Cf`` chars, wraps external content in per-call untrusted-data
+        boundaries, and keeps the first 1,500 chars plus keyword lines up to ``max_chars``.
         """
         del max_age  # Olostep SDK scrapes.create() does not accept max_age; ignore in cache key.
+        # Static/scheme/userinfo/IP checks always apply; DNS fail-closed applies on live fetches.
+        static_err = validate_public_url(url, fail_closed_dns=False)
+        if static_err is not None:
+            raise ValueError(static_err)
         params = {"url": url}
         cache_key = _make_cache_key("web_scrape", params)
 
@@ -291,7 +439,7 @@ class OlostepClient:
         if cached is not None:
             md, truncated = _smart_truncate_markdown(cached.get("markdown", ""), max_chars=max_chars)
             out = dict(cached)
-            out["markdown"] = md
+            out["markdown"] = _wrap_untrusted_web_data(md)
             if truncated:
                 out["truncated"] = True
             return out
@@ -301,6 +449,10 @@ class OlostepClient:
                 f"No cached Olostep web_scrape response for url={url!r}. "
                 "Run once with live_olostep=True to populate the cache."
             )
+
+        live_err = validate_public_url(url, fail_closed_dns=True)
+        if live_err is not None:
+            raise ValueError(live_err)
 
         result = self._get_live_client().scrapes.create(
             url_to_scrape=url,
@@ -318,7 +470,7 @@ class OlostepClient:
         self._write_cache(cache_key, "web_scrape", params, payload)
         md, truncated = _smart_truncate_markdown(payload["markdown"], max_chars=max_chars)
         out = dict(payload)
-        out["markdown"] = md
+        out["markdown"] = _wrap_untrusted_web_data(md)
         if truncated:
             out["truncated"] = True
         return out

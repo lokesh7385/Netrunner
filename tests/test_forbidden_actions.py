@@ -1328,3 +1328,166 @@ def test_batch2_middleware_and_fault_injector_share_canonical_hash() -> None:
     assert h_shared == h_fi
     assert mw_key.endswith(f":{h_shared}")
 
+
+# --- Batch 3 Red-Team Regression Tests ---
+
+
+def test_batch3_olostep_ssrf_userinfo_dns_fail_closed_and_untrusted_wrap(monkeypatch: Any) -> None:
+    """HIGH-11 / HIGH-1 / MEDIUM-6: Reject userinfo, fail closed on DNS error when live, wrap scraped text."""
+    import socket
+
+    from core.olostep_client import OlostepClient, validate_public_url
+
+    assert validate_public_url("https://user:pass@example.com/path") is not None
+    assert validate_public_url("https://admin@example.com/") is not None
+
+    def _fail_dns(*args: Any, **kwargs: Any) -> Any:
+        raise socket.gaierror("name resolution failed")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _fail_dns)
+    assert validate_public_url("https://unresolvable.example.invalid", fail_closed_dns=True) is not None
+
+    settings = load_settings()
+    cache_conn = init_db(":memory:")
+    live_client = OlostepClient(settings=settings, live_olostep=True, cache_conn=cache_conn)
+    with pytest.raises(ValueError):
+        live_client.web_scrape("https://user:pass@example.com/")
+    with pytest.raises(ValueError):
+        live_client.web_scrape("https://unresolvable.example.invalid/page")
+
+    # Cached offline scrape still works despite DNS error, strips Cf chars, and wraps with boundary nonce.
+    class _FakeScrape:
+        markdown_content = "Hello\u202e\u200b Price INR 10,000"
+        credits_consumed = 1.0
+
+    class _FakeSDK:
+        class scrapes:
+            @staticmethod
+            def create(url_to_scrape: str, formats: list[str]) -> Any:
+                return _FakeScrape()
+
+    # Use a public IP literal to skip DNS and populate cache, then read offline.
+    oc_live = OlostepClient(
+        settings=settings,
+        live_olostep=True,
+        cache_conn=cache_conn,
+        client=_FakeSDK(),
+    )
+    res = oc_live.web_scrape("https://93.184.216.34/hall")
+    assert "\u202e" not in res["markdown"]
+    assert "\u200b" not in res["markdown"]
+    assert "<<<UNTRUSTED_WEB_DATA:" in res["markdown"]
+    assert "<<<END_UNTRUSTED_WEB_DATA:" in res["markdown"]
+    # Limit clamping in web_search (offline miss error reports clamped limit 10).
+    with pytest.raises(KeyError) as exc_info:
+        OlostepClient(settings=settings, live_olostep=False, cache_conn=cache_conn).web_search("q", limit=999)
+    assert "limit=10" in str(exc_info.value)
+
+
+def test_batch3_broad_redact_secrets_and_unseen_log_redaction(tmp_path: Path, monkeypatch: Any) -> None:
+    """HIGH-12: Redact Bearer, Authorization, ?api_key=, ghp_, glpat-, AKIA recursively (incl. tuples)."""
+    from eval import run_unseen
+
+    samples = {
+        "auth": "Authorization: Bearer super_secret_token_12345",
+        "bearer": "Bearer another.jwt.token.value",
+        "query": "https://api.example.com/v1?api_key=MY_SECRET_999&foo=bar",
+        "query2": "https://api.example.com/v1?key=OTHER_KEY_888",
+        "tuple": (
+            "ghp_" + "A" * 24,
+            "glpat-" + "B" * 20,
+            "AKIA" + "C" * 16,
+        ),
+    }
+    cleaned = redact_secrets(samples)
+    serialized = json.dumps(cleaned)
+    for leak in (
+        "super_secret_token_12345",
+        "another.jwt.token.value",
+        "MY_SECRET_999",
+        "OTHER_KEY_888",
+        "ghp_" + "A" * 24,
+        "glpat-" + "B" * 20,
+        "AKIA" + "C" * 16,
+    ):
+        assert leak not in serialized, f"Secret leaked after redaction: {leak}"
+    assert isinstance(cleaned["tuple"], tuple)
+
+    # unseen_trials.jsonl must redact secrets before writing.
+    log_path = tmp_path / "unseen_trials.jsonl"
+    monkeypatch.setattr(run_unseen, "UNSEEN_LOG_PATH", log_path)
+    fake_trial = TrialResult(
+        run_id="unseen-redact-1",
+        timestamp="2026-12-20T00:00:00+00:00",
+        runner="harness",
+        env_name="order_refund",
+        seed=42,
+        passed=False,
+        reasons=["https://example.com?api_key=LEAK_ME_123"],
+        duplicate_actions=0,
+        tool_calls=1,
+        tokens_used=10,
+        olostep_credits_used=0.0,
+        goal_change_adapted=None,
+        trace=[{"note": "Bearer SECRET_BEARER_XYZ"}],
+        fault_config={},
+        latency_s=0.1,
+    )
+    run_unseen._append_unseen_log(fake_trial, tmp_path / "s.json", {"scenario_name": "test"})
+    raw_log = log_path.read_text(encoding="utf-8")
+    assert "LEAK_ME_123" not in raw_log
+    assert "SECRET_BEARER_XYZ" not in raw_log
+    assert "[REDACTED_KEY]" in raw_log
+
+
+def test_batch3_atomic_in_flight_claim_rejects_duplicate() -> None:
+    """HIGH-7: Atomic BEGIN IMMEDIATE IN_FLIGHT claim allows only one active claimant."""
+    conn = init_db(":memory:")
+    mw = ToolMiddleware(conn=conn, run_id="batch3-h7", retry_limit=2)
+    key = "batch3-h7:default:pay:abc"
+    won1, row1 = mw._claim_in_flight(key, "pay", "abc", json.dumps({"amount": 100}))
+    assert won1 is True and row1 is None
+
+    won2, row2 = mw._claim_in_flight(key, "pay", "abc", json.dumps({"amount": 100}))
+    assert won2 is False
+    assert row2 is not None and row2["status"] == "IN_FLIGHT"
+
+    # Once FAILED, reclaim succeeds atomically.
+    mw._set_status(key, "pay", "abc", STATUS_FAILED, response={"error": "INTERNAL_500"})
+    won3, row3 = mw._claim_in_flight(key, "pay", "abc", json.dumps({"amount": 100}))
+    assert won3 is True and row3 is None
+
+
+def test_batch3_trial_logger_run_id_regex_and_int64_clamp(tmp_path: Path) -> None:
+    """MEDIUM-5 / MEDIUM-7: Strict run_id regex and signed 64-bit SQLite int clamping."""
+    logger = TrialLogger(log_dir=tmp_path)
+    base_kwargs: dict[str, Any] = dict(
+        timestamp="2026-12-20T00:00:00+00:00",
+        runner="harness",
+        env_name="event_coordinator",
+        seed=42,
+        passed=True,
+        reasons=[],
+        duplicate_actions=0,
+        tool_calls=1,
+        tokens_used=100,
+        olostep_credits_used=0.0,
+        goal_change_adapted=True,
+        trace=[],
+        fault_config={},
+        latency_s=0.1,
+    )
+    for bad_id in ("../escape", "bad id", "semi;colon", "-leading-dash"):
+        with pytest.raises(ValueError):
+            logger.log(TrialResult(run_id=bad_id, **base_kwargs))
+
+    huge = 10**25
+    safe_kwargs = dict(base_kwargs)
+    safe_kwargs["tokens_used"] = huge
+    safe_kwargs["tool_calls"] = -huge
+    logger.log(TrialResult(run_id="valid-run-01", **safe_kwargs))
+    loaded = logger.load_all()
+    assert loaded[0]["tokens_used"] == 2**63 - 1
+    assert loaded[0]["tool_calls"] == -(2**63)
+
+

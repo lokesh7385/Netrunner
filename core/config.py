@@ -60,7 +60,19 @@ class Settings(BaseModel):
         if value is None:
             return None
         text = str(value).strip()
-        return text or None
+        if not text:
+            return None
+        from urllib.parse import urlparse
+
+        parsed = urlparse(text)
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").lower()
+        is_loopback = host in {"localhost", "127.0.0.1", "::1"}
+        if scheme != "https" and not (scheme == "http" and is_loopback):
+            raise ValueError(
+                f"llm_base_url must use https:// for non-loopback hosts (got {text!r})."
+            )
+        return text
 
     def resolved_db_path(self) -> Path:
         """Return ``db_path`` resolved relative to the repository root if relative."""

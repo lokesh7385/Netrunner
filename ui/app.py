@@ -199,14 +199,34 @@ def _to_record(result: TrialResult | dict[str, Any] | None) -> dict[str, Any] | 
     }
 
 
+def _trial_chaos_tier(rec: dict[str, Any]) -> int:
+    """Rank trial preference: 2 = seed=42 full chaos, 1 = any full chaos, 0 = other."""
+    fc = rec.get("fault_config") or {}
+    if not isinstance(fc, dict):
+        return 0
+    is_full_chaos = bool(fc.get("mid_run_goal_change")) and (
+        _safe_float(fc.get("timeout_after_write", 0.0)) > 0.0
+    )
+    if not is_full_chaos:
+        return 0
+    if _safe_int(rec.get("seed", fc.get("seed", -1)), -1) == 42:
+        return 2
+    return 1
+
+
 def _load_latest_jsonl_scoreboard(
     jsonl_path: Path = TRIALS_JSONL_PATH,
 ) -> tuple[dict[tuple[str, str], dict[str, Any]], int]:
-    """Load the latest record per ``(runner, env_name)`` from ``eval/logs/trials.jsonl``."""
-    latest: dict[tuple[str, str], dict[str, Any]] = {}
+    """Load the best latest record per ``(runner, env_name)`` from ``eval/logs/trials.jsonl``.
+
+    Prefers full-chaos ``seed=42`` runs (``mid_run_goal_change=True`` and
+    ``timeout_after_write > 0``), then any full-chaos run, falling back to the
+    latest record only when no chaos trial exists.
+    """
+    best: dict[tuple[str, str], tuple[int, dict[str, Any]]] = {}
     total_lines = 0
     if not jsonl_path.exists():
-        return latest, 0
+        return {}, 0
     try:
         for line in jsonl_path.read_text(encoding="utf-8").splitlines():
             if not line.strip():
@@ -216,11 +236,15 @@ def _load_latest_jsonl_scoreboard(
             except json.JSONDecodeError:
                 continue
             if isinstance(rec, dict) and rec.get("runner") and rec.get("env_name"):
-                latest[(str(rec["runner"]), str(rec["env_name"]))] = rec
+                key = (str(rec["runner"]), str(rec["env_name"]))
+                tier = _trial_chaos_tier(rec)
+                prev = best.get(key)
+                if prev is None or tier >= prev[0]:
+                    best[key] = (tier, rec)
                 total_lines += 1
     except OSError:
         return {}, 0
-    return latest, total_lines
+    return {key: rec for key, (_, rec) in best.items()}, total_lines
 
 
 def _resolve_run_harness() -> tuple[Callable[..., Any] | None, str | None]:
@@ -505,7 +529,7 @@ def _classify_tool_event(event: dict[str, Any]) -> tuple[str, str]:
 
 
 def _render_trace(record: dict[str, Any]) -> None:
-    """Render Soft UI verdict banner and scannable step timeline for one runner."""
+    """Render Light Neumorphism verdict card and non-redundant collapsible trace."""
     passed = bool(record.get("passed", False))
     verdict_pill = _pill("PASS" if passed else "FAIL", "pass" if passed else "fail")
     dups = _safe_int(record.get("duplicate_actions", 0))
@@ -514,9 +538,8 @@ def _render_trace(record: dict[str, Any]) -> None:
         "pass" if dups == 0 else "fail",
     )
     gc_raw = record.get("goal_change_adapted")
-    gc_label = f"GOAL ADAPT: {_format_goal_change(gc_raw)}"
     gc_pill = _pill(
-        gc_label,
+        f"GOAL ADAPT: {_format_goal_change(gc_raw)}",
         "pass" if gc_raw is True else ("fail" if gc_raw is False else "neutral"),
     )
 
@@ -539,99 +562,123 @@ def _render_trace(record: dict[str, Any]) -> None:
         unsafe_allow_html=True,
     )
 
-    reasons = record.get("reasons") or []
+    reasons = redact_secrets(record.get("reasons") or [])
     if reasons:
         with st.expander(f"Verification Reasons ({len(reasons)})", expanded=not passed):
             for reason in reasons:
-                st.write(f"- {reason}")
+                st.text(f"- {reason}")
 
-    trace = record.get("trace") or []
+    trace = redact_secrets(record.get("trace") or [])
     if not trace:
         st.info("No trace events recorded.")
         return
 
-    for idx, event in enumerate(trace, start=1):
-        event_type = event.get("type") or event.get("event") or "step"
-        step_num_raw = event.get("step", idx)
-        step_num_html = html.escape(str(step_num_raw))
-
-        if event_type in {"goal_change", "goal_update"}:
-            version = event.get("goal_version")
-            ver_suffix = f" v{html.escape(str(version))}" if version is not None else ""
-            msg = html.escape(str(event.get("message") or "Environment goal updated."))
-            st.markdown(
-                f'<div class="step-row">'
-                f'{_pill("🎯 GOAL UPDATE" + ver_suffix, "fault")}'
-                f'<b>Step {step_num_html}</b> — {msg}</div>',
-                unsafe_allow_html=True,
-            )
-            if event.get("updated_goal"):
-                with st.expander(f"Step {step_num_raw} · Updated goal JSON", expanded=False):
-                    st.json(event["updated_goal"])
+    fault_count = 0
+    goal_update_count = 0
+    reconcile_count = 0
+    for event in trace:
+        etype = event.get("type") or event.get("event") or "step"
+        if etype in {"goal_change", "goal_update"}:
+            goal_update_count += 1
             continue
-
-        if event_type == "verify_before_done":
-            v_passed = bool(event.get("passed", False))
-            v_label = "✅ VERIFY GATE" if v_passed else "⛔ VERIFY GATE"
-            v_pill = _pill(v_label, "pass" if v_passed else "fault")
-            v_status = "passed" if v_passed else "blocked exit"
-            st.markdown(
-                f'<div class="step-row">{v_pill}<b>Step {step_num_html}</b> — Verify-Before-Done {v_status}</div>',
-                unsafe_allow_html=True,
-            )
-            details = event.get("reasons") or []
-            if details or event.get("content"):
-                with st.expander(f"Step {step_num_raw} · Verify gate details", expanded=False):
-                    for r in details:
-                        st.write(f"- {r}")
-                    if event.get("content"):
-                        st.caption(str(event["content"]))
+        if not event.get("tool_name"):
             continue
+        badge, _ = _classify_tool_event(event)
+        if "FAULT" in badge or "ERROR" in badge or "BLOCKED" in badge:
+            fault_count += 1
+        if "RECONCILED" in badge or "SKIPPED" in badge:
+            reconcile_count += 1
 
-        if event_type == "final_message":
-            content = str(event.get("content") or "").strip()
-            if content:
-                preview = html.escape(content[:140] + ("…" if len(content) > 140 else ""))
+    parts = [f"{calls} tries"]
+    if fault_count:
+        parts.append(f"{fault_count} fault{'s' if fault_count != 1 else ''}")
+    if reconcile_count:
+        parts.append(f"{reconcile_count} reconciled")
+    if goal_update_count:
+        parts.append(f"{goal_update_count} goal update{'s' if goal_update_count != 1 else ''}")
+
+    with st.expander(f"Tries & Details ({' · '.join(parts)})", expanded=False):
+        for idx, event in enumerate(trace, start=1):
+            event_type = event.get("type") or event.get("event") or "step"
+            step_num_raw = event.get("step", idx)
+            step_num_html = html.escape(str(step_num_raw))
+
+            if event_type in {"goal_change", "goal_update"}:
+                version = event.get("goal_version")
+                ver_suffix = f" v{html.escape(str(version))}" if version is not None else ""
+                msg = html.escape(str(event.get("message") or "Environment goal updated."))
                 st.markdown(
-                    f'<div class="step-row">{_pill("FINAL", "neutral")}<b>Step {step_num_html}</b> — {preview}</div>',
+                    f'<div class="step-row">'
+                    f'{_pill("🎯 GOAL UPDATE" + ver_suffix, "fault")}'
+                    f'<b>Step {step_num_html}</b> — {msg}</div>',
                     unsafe_allow_html=True,
                 )
-            continue
+                if event.get("updated_goal"):
+                    with st.expander("View JSON", expanded=False):
+                        st.json(event["updated_goal"])
+                continue
 
-        tool_name = str(event.get("tool_name") or "").strip()
-        if not tool_name:
-            continue
+            if event_type == "verify_before_done":
+                v_passed = bool(event.get("passed", False))
+                v_label = "✅ VERIFY GATE" if v_passed else "⛔ VERIFY GATE"
+                v_pill = _pill(v_label, "pass" if v_passed else "fault")
+                v_status = "passed" if v_passed else "blocked exit"
+                st.markdown(
+                    f'<div class="step-row">{v_pill}<b>Step {step_num_html}</b> — Verify-Before-Done {v_status}</div>',
+                    unsafe_allow_html=True,
+                )
+                details = event.get("reasons") or []
+                if details or event.get("content"):
+                    with st.expander("View details", expanded=False):
+                        for r in details:
+                            st.text(f"- {r}")
+                        if event.get("content"):
+                            st.text(str(event["content"]))
+                continue
 
-        badge_label, pill_kind = _classify_tool_event(event)
-        err = event.get("error")
-        result = event.get("result")
-        if not err and isinstance(result, dict) and result.get("status") == "error":
-            err = result.get("error") or result.get("message")
-        suffix = f" — <code>{html.escape(str(err))}</code>" if err else ""
-        latency_ms = event.get("latency_ms")
-        lat_txt = f" · {html.escape(str(latency_ms))} ms" if latency_ms is not None else ""
+            if event_type == "final_message":
+                content = str(event.get("content") or "").strip()
+                if content:
+                    preview = html.escape(content[:140] + ("…" if len(content) > 140 else ""))
+                    st.markdown(
+                        f'<div class="step-row">{_pill("FINAL", "neutral")}<b>Step {step_num_html}</b> — {preview}</div>',
+                        unsafe_allow_html=True,
+                    )
+                continue
 
-        st.markdown(
-            f'<div class="step-row">'
-            f'{_pill(badge_label, pill_kind)}'
-            f'<b>Step {step_num_html}</b> · <code>{html.escape(tool_name)}</code>{suffix}'
-            f'<span style="color:#475569;font-size:0.8rem;">{lat_txt}</span></div>',
-            unsafe_allow_html=True,
-        )
+            tool_name = str(event.get("tool_name") or "").strip()
+            if not tool_name:
+                continue
 
-        args = event.get("arguments")
-        has_payload = bool(args) or result is not None
-        if has_payload:
-            with st.expander(f"Step {step_num_raw} · {tool_name} details", expanded=False):
-                if args:
-                    st.markdown("**Arguments**")
-                    st.json(args)
-                if result is not None:
-                    st.markdown("**Result**")
-                    if isinstance(result, (dict, list)):
-                        st.json(result)
-                    else:
-                        st.write(result)
+            badge_label, pill_kind = _classify_tool_event(event)
+            err = event.get("error")
+            result = event.get("result")
+            if not err and isinstance(result, dict) and result.get("status") == "error":
+                err = result.get("error") or result.get("message")
+            suffix = f" — <code>{html.escape(str(err))}</code>" if err else ""
+            latency_ms = event.get("latency_ms")
+            lat_txt = f" · {html.escape(str(latency_ms))} ms" if latency_ms is not None else ""
+
+            st.markdown(
+                f'<div class="step-row">'
+                f'{_pill(badge_label, pill_kind)}'
+                f'<b>Step {step_num_html}</b> · <code>{html.escape(tool_name)}</code>{suffix}'
+                f'<span style="color:#475569;font-size:0.8rem;">{lat_txt}</span></div>',
+                unsafe_allow_html=True,
+            )
+
+            args = event.get("arguments")
+            if args or result is not None:
+                with st.expander("View JSON", expanded=False):
+                    if args:
+                        st.markdown("**Arguments**")
+                        st.json(args)
+                    if result is not None:
+                        st.markdown("**Result**")
+                        if isinstance(result, (dict, list)):
+                            st.json(result)
+                        else:
+                            st.text(str(result))
 
 
 def _render_labeled_bar_chart(
@@ -783,13 +830,34 @@ def main() -> None:
             index=0,
         )
         env_name = ENV_CHOICES[selected_idx][0]
-        seed = int(st.number_input("Seed", value=42, step=1))
+        seed = int(st.number_input("Seed", min_value=0, max_value=2147483647, value=42, step=1))
 
         st.markdown("**Chaos Faults**")
-        timeout_after_write = st.checkbox("Timeout After Write (504 once)", value=True)
-        random_500 = st.checkbox("Random 500s (20% rate)", value=True)
-        stale_read = st.checkbox("Stale Read", value=True)
-        mid_run_goal_change = st.checkbox("Mid-Run Goal Change", value=True)
+        chaos_mode = st.toggle(
+            "Chaos Mode",
+            value=True,
+            help="Master switch. Turn OFF to run both agents cleanly with zero injected faults.",
+        )
+        timeout_after_write = st.checkbox(
+            "Timeout After Write (504 once)",
+            value=True,
+            disabled=not chaos_mode,
+        )
+        random_500 = st.checkbox(
+            "Random 500s (20% rate)",
+            value=True,
+            disabled=not chaos_mode,
+        )
+        stale_read = st.checkbox(
+            "Stale Read",
+            value=True,
+            disabled=not chaos_mode,
+        )
+        mid_run_goal_change = st.checkbox(
+            "Mid-Run Goal Change",
+            value=True,
+            disabled=not chaos_mode,
+        )
 
         st.markdown("**Web Data**")
         live_olostep = st.toggle(
@@ -812,10 +880,10 @@ def main() -> None:
         st.session_state["harness_notice"] = None
         base_ok = False
         fault_config = FaultConfig(
-            timeout_after_write=1.0 if timeout_after_write else 0.0,
-            random_500=0.2 if random_500 else 0.0,
-            stale_read=stale_read,
-            mid_run_goal_change=mid_run_goal_change,
+            timeout_after_write=1.0 if (chaos_mode and timeout_after_write) else 0.0,
+            random_500=0.2 if (chaos_mode and random_500) else 0.0,
+            stale_read=chaos_mode and stale_read,
+            mid_run_goal_change=chaos_mode and mid_run_goal_change,
             seed=seed,
         )
         logger = TrialLogger()
@@ -868,6 +936,12 @@ def main() -> None:
 
     # --- Side-by-Side Comparison (preload latest logged trace if none run live yet) ---
     st.subheader("Side-by-Side Execution Trace")
+    st.caption(
+        "⚠️ **FAULT** = intentionally injected chaos (e.g. `TIMEOUT_GATEWAY_504` / `INTERNAL_500`) · "
+        "🔄 **RECONCILED** = duplicate blocked or confirmed from DB · "
+        "🎯 **GOAL UPDATE** = mid-run constraint change · "
+        "✅ **VERIFY GATE** = live DB check before exit"
+    )
     baseline_record = _to_record(st.session_state.get("baseline_result"))
     harness_record = _to_record(st.session_state.get("harness_result"))
     preloaded_label: str | None = None

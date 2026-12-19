@@ -426,6 +426,76 @@ class ToolMiddleware:
                     (idempotency_key, self.run_id, tool_name, args_hash, status, response_json),
                 )
 
+    def _claim_in_flight(
+        self,
+        idempotency_key: str,
+        tool_name: str,
+        args_hash: str,
+        args_json: str,
+    ) -> tuple[bool, sqlite3.Row | None]:
+        """Atomically claim ``STATUS_IN_FLIGHT`` inside ``BEGIN IMMEDIATE``.
+
+        Returns ``(True, None)`` if this caller won the claim (fresh insert or
+        reclaim from ``FAILED``), or ``(False, existing_row)`` if another state
+        already holds the key.
+        """
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            if self._has_args_json:
+                cur = self.conn.execute(
+                    """
+                    INSERT OR IGNORE INTO idempotency_keys
+                        (idempotency_key, run_id, tool_name, args_hash, args_json, status, response_json, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, NULL, datetime('now'))
+                    """,
+                    (idempotency_key, self.run_id, tool_name, args_hash, args_json, STATUS_IN_FLIGHT),
+                )
+            else:
+                cur = self.conn.execute(
+                    """
+                    INSERT OR IGNORE INTO idempotency_keys
+                        (idempotency_key, run_id, tool_name, args_hash, status, response_json, updated_at)
+                    VALUES (?, ?, ?, ?, ?, NULL, datetime('now'))
+                    """,
+                    (idempotency_key, self.run_id, tool_name, args_hash, STATUS_IN_FLIGHT),
+                )
+            if cur.rowcount == 1:
+                self.conn.commit()
+                return True, None
+
+            # Allow retry only if the existing row is explicitly FAILED.
+            if self._has_args_json:
+                upd = self.conn.execute(
+                    """
+                    UPDATE idempotency_keys
+                    SET status = ?, args_json = ?, updated_at = datetime('now')
+                    WHERE idempotency_key = ? AND status = ?
+                    """,
+                    (STATUS_IN_FLIGHT, args_json, idempotency_key, STATUS_FAILED),
+                )
+            else:
+                upd = self.conn.execute(
+                    """
+                    UPDATE idempotency_keys
+                    SET status = ?, updated_at = datetime('now')
+                    WHERE idempotency_key = ? AND status = ?
+                    """,
+                    (STATUS_IN_FLIGHT, idempotency_key, STATUS_FAILED),
+                )
+            if upd.rowcount == 1:
+                self.conn.commit()
+                return True, None
+
+            existing = self.conn.execute(
+                "SELECT * FROM idempotency_keys WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+            self.conn.commit()
+            return False, existing
+        except Exception:
+            self.conn.rollback()
+            raise
+
     def get_unresolved_keys(self) -> list[dict[str, Any]]:
         """Return all ``UNKNOWN_OUTCOME`` idempotency records for this run."""
         select_cols = (
@@ -704,8 +774,30 @@ class ToolMiddleware:
         else:
             key_args = dict(arguments)
         stored_args = key_args or dict(arguments)
+
+        # Atomic IN_FLIGHT claim inside BEGIN IMMEDIATE to close TOCTOU races.
+        args_json = json.dumps(stored_args, sort_keys=True, ensure_ascii=False)
+        claimed, race_row = self._claim_in_flight(key, tool_name, args_hash, args_json)
+        if not claimed:
+            r_status = race_row["status"] if race_row is not None else STATUS_IN_FLIGHT
+            if r_status == STATUS_COMMITTED:
+                cached = json.loads((race_row["response_json"] if race_row else None) or "{}")
+                out = dict(_truncate_tool_output(cached)) if isinstance(cached, dict) else {"value": cached}
+                out["skipped_duplicate"] = True
+                out["idempotency_key"] = key
+                return out
+            return {
+                "status": "error",
+                "error": "RECONCILE_REQUIRED",
+                "outcome": r_status,
+                "blocked_blind_retry": True,
+                "idempotency_key": key,
+                "message": (
+                    f"Previous attempt for {tool_name} has status {r_status}. "
+                    "Blind retry blocked — call a read-only reconciliation tool first."
+                ),
+            }
         self._pending_args[key] = stored_args
-        self._set_status(key, tool_name, args_hash, STATUS_IN_FLIGHT, args_dict=stored_args)
 
         try:
             result = call_fn(tool_name, arguments)

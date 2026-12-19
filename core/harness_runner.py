@@ -174,11 +174,16 @@ def _log_action(
     credits_used: float,
     latency_ms: float,
 ) -> None:
+    from eval.logger import redact_secrets
+
     error = (
         result.get("error")
         if isinstance(result, dict) and (result.get("status") == "error" or bool(result.get("error")))
         else None
     )
+    safe_args = redact_secrets(args)
+    safe_result = redact_secrets(result)
+    safe_error = redact_secrets(str(error)) if error is not None else None
     conn.execute(
         """
         INSERT INTO action_log
@@ -190,10 +195,10 @@ def _log_action(
             run_id,
             int(step),
             tool_name,
-            json.dumps(args, ensure_ascii=False),
+            json.dumps(safe_args, ensure_ascii=False),
             idempotency_key,
-            json.dumps(result, ensure_ascii=False),
-            str(error) if error is not None else None,
+            json.dumps(safe_result, ensure_ascii=False),
+            safe_error,
             int(is_duplicate),
             float(credits_used),
             float(latency_ms),

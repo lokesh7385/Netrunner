@@ -41,7 +41,19 @@ def _make_cached_olostep() -> OlostepClient:
     fake_sdk = types.SimpleNamespace(searches=FakeSearches(), scrapes=FakeScrapes())
     seeder = OlostepClient(settings, live_olostep=True, cache_conn=conn, client=fake_sdk)
     seeder.web_search("workshop venue wifi projector", limit=5)
-    seeder.web_scrape("https://cedar-hub.example.com", max_age=0)
+    from core.olostep_client import _make_cache_key
+
+    seeder._write_cache(
+        _make_cache_key("web_scrape", {"url": "https://cedar-hub.example.com"}),
+        "web_scrape",
+        {"url": "https://cedar-hub.example.com"},
+        {
+            "url": "https://cedar-hub.example.com",
+            "markdown": "# Cedar Workshop Hub\nPrice: INR 22000\nFeatures: projector, wifi",
+            "credits_consumed": 1.0,
+            "cached": False,
+        },
+    )
 
     return OlostepClient(settings, live_olostep=False, cache_conn=conn, client=None)
 
@@ -389,7 +401,7 @@ def test_web_research_url_bounds_and_credits_sanitization() -> None:
 
     env.execute_tool("web_search", {"query": "q", "limit": -5})
     env.execute_tool("web_search", {"query": "q", "limit": 999})
-    assert captured["limits"] == [1, 20]
+    assert captured["limits"] == [1, 10]
 
     env.execute_tool("web_scrape", {"url": "https://example.com/a", "max_age": -10})
     env.execute_tool("web_scrape", {"url": "https://example.com/b", "max_age": 999999})

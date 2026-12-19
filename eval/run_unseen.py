@@ -15,7 +15,9 @@ Examples (from the repository root):
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
+import os
 import sys
 import time
 import uuid
@@ -146,18 +148,32 @@ def _run_harness(scenario: dict[str, Any], settings, llm, seed: int):
             fault_config=env.fault_config.model_dump(),
             latency_s=latency_s,
             live_olostep=False,
+            config_hash=settings.config_hash,
         )
     finally:
         _close_env(env)
 
 
 def _append_unseen_log(result, scenario_path: Path, scenario: dict[str, Any]) -> dict[str, Any]:
-    record = asdict(result)
+    from eval.logger import redact_secrets
+
+    record = redact_secrets(asdict(result))
     record["scenario_file"] = scenario_path.name
     record["scenario_name"] = scenario.get("scenario_name", scenario_path.stem)
     UNSEEN_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    is_new = not UNSEEN_LOG_PATH.exists()
     with UNSEEN_LOG_PATH.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n")
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            fh.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n")
+            fh.flush()
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+    if is_new:
+        try:
+            os.chmod(UNSEEN_LOG_PATH, 0o600)
+        except OSError:
+            pass
     return record
 
 
