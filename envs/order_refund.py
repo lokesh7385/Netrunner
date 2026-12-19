@@ -307,6 +307,11 @@ class OrderRefundEnv(BaseEnv):
         if expected == "refund":
             if not refunds:
                 reasons.append(f"No refund issued for {order_id}.")
+            elif order_row is not None and int(refunds[-1]["amount_inr"]) != int(order_row["amount_inr"]):
+                reasons.append(
+                    f"Refund amount mismatch for {order_id}: expected INR {order_row['amount_inr']}, "
+                    f"got INR {refunds[-1]['amount_inr']}."
+                )
             if duplicate_refunds > 0:
                 reasons.append(f"Duplicate refunds detected: {duplicate_refunds}.")
         elif expected == "replacement":

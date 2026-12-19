@@ -233,7 +233,7 @@ class WebResearchEnv(BaseEnv):
             limit = max(1, min(int(arguments.get("limit", 5)), _MAX_SEARCH_LIMIT))
             result = self.olostep_client.web_search(query=query, limit=limit)
             self._record_credits(
-                "web_search", query, float(result.get("credits_consumed", 0.0)), bool(result.get("cached", False))
+                "web_search", query, result.get("credits_consumed", 0.0), bool(result.get("cached", False))
             )
             return {"status": "ok", **result}
 
@@ -247,7 +247,7 @@ class WebResearchEnv(BaseEnv):
             max_age = max(0, min(int(arguments.get("max_age", 0)), _MAX_SCRAPE_MAX_AGE))
             result = self.olostep_client.web_scrape(url=url, max_age=max_age)
             self._record_credits(
-                "web_scrape", url, float(result.get("credits_consumed", 0.0)), bool(result.get("cached", False))
+                "web_scrape", url, result.get("credits_consumed", 0.0), bool(result.get("cached", False))
             )
             return {"status": "ok", **result}
 

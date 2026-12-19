@@ -247,8 +247,8 @@ class FaultInjector(BaseEnv):
             else:
                 self._seen_mutating_hashes.add(key)
 
-        # 5. Timeout AFTER write commits.
-        if self._eligible_for_timeout(name, is_mutating):
+        # 5. Timeout AFTER write commits (never mask failed writes with 504).
+        if not is_failed and self._eligible_for_timeout(name, is_mutating):
             should_timeout = self.rng.random() < self.fault_config.timeout_after_write
             if should_timeout:
                 self._timeout_fired_once.add(name)

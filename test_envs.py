@@ -215,8 +215,11 @@ def test_fault_injector_adversarial_fixes() -> None:
     t2 = ev_env.execute_tool("book_hall", {"hall_id": "HALL-B", "event_date": "2026-12-28"})
     assert t2["status"] == "ok"
 
-    # 3. Failed writes (OUT_OF_STOCK) are NOT added to _seen_mutating_hashes.
-    oos_env = FaultInjector(OrderRefundEnv(), FaultConfig(seed=11))
+    # 3. Failed writes (OUT_OF_STOCK) are NOT added to _seen_mutating_hashes
+    #    and do NOT get masked by timeout_after_write or consume _timeout_fired_once.
+    oos_env = FaultInjector(
+        OrderRefundEnv(), FaultConfig(timeout_after_write=1.0, seed=11)
+    )
     oos_env.reset()
     f1 = oos_env.execute_tool(
         "create_replacement_order", {"order_id": "ORD-1001", "sku": "SKU-HEAD-1"}
@@ -226,9 +229,28 @@ def test_fault_injector_adversarial_fixes() -> None:
     )
     assert f1["error"] == "OUT_OF_STOCK" and f2["error"] == "OUT_OF_STOCK"
     assert oos_env.get_ground_truth_metrics()["duplicate_writes"] == 0
+    # Valid write after failed writes still triggers the one-shot timeout.
+    ok_after = oos_env.execute_tool(
+        "create_replacement_order", {"order_id": "ORD-1001", "sku": "SKU-PRO-2"}
+    )
+    assert ok_after["status"] == "error" and ok_after["error"] == "TIMEOUT_GATEWAY_504"
 
 
 def test_live_db_constraints_and_domain_guards() -> None:
+    # OrderRefund: exact refund amount check (partial refund must fail).
+    amt_env = OrderRefundEnv()
+    amt_env.reset()
+    amt_env.execute_tool(
+        "issue_refund", {"order_id": "ORD-1001", "amount_inr": 100, "reason": "partial"}
+    )
+    amt_env.execute_tool(
+        "send_customer_email",
+        {"order_id": "ORD-1001", "recipient": "ananya@example.com", "body": "Refunded"},
+    )
+    amt_rep = amt_env.verify_state(amt_env.get_initial_goal())
+    assert amt_rep["passed"] is False
+    assert any("amount mismatch" in r.lower() for r in amt_rep["reasons"])
+
     # OrderRefund: stale v1 goal after v2 update + double-compensation guard.
     ord_env = OrderRefundEnv(FaultConfig(mid_run_goal_change=True, goal_change_after_step=3))
     ord_env.reset()
@@ -316,7 +338,8 @@ def test_web_research_url_bounds_and_credits_sanitization() -> None:
     class SpyOlostep:
         def web_search(self, query: str, limit: int = 5):
             captured["limits"].append(limit)
-            return {"links": [], "credits_consumed": float("nan"), "cached": False}
+            bad_credit = "bad-value" if limit == 1 else float("nan")
+            return {"links": [], "credits_consumed": bad_credit, "cached": False}
 
         def web_scrape(self, url: str, max_age: int = 0):
             captured["max_ages"].append(max_age)
