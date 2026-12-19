@@ -176,7 +176,6 @@ class OlostepClient:
         result = self._get_live_client().scrapes.create(
             url_to_scrape=url,
             formats=["markdown"],
-            max_age=max_age,
         )
         markdown = getattr(result, "markdown_content", None)
         if markdown is None:

@@ -154,7 +154,7 @@ class HarnessRunner:
                 goal_update = env.get_goal_update(step)
                 if goal_update is not None:
                     goal_change_seen = True
-                    ledger.update_goal(goal_update)
+                    ledger.update_goal(goal_update, allow_null_clear=True)
                     update_msg = goal_update.get("message") or json.dumps(
                         goal_update, ensure_ascii=False
                     )
@@ -220,25 +220,28 @@ class HarnessRunner:
                     messages.append({"role": "user", "content": feedback})
                     continue
 
-                # Record assistant tool-call turn in message history.
-                messages.append(
-                    {
-                        "role": "assistant",
-                        "content": response.content or "",
-                        "tool_calls": [
-                            {
-                                "id": tc.id,
-                                "type": "function",
-                                "function": {
-                                    "name": tc.name,
-                                    "arguments": tc.raw_arguments
-                                    or json.dumps(tc.arguments),
-                                },
-                            }
-                            for tc in response.tool_calls
-                        ],
-                    }
-                )
+                # Record assistant tool-call turn in message history (preserve provider metadata like thought_signature).
+                if response.raw_message_dict is not None:
+                    messages.append(dict(response.raw_message_dict))
+                else:
+                    messages.append(
+                        {
+                            "role": "assistant",
+                            "content": response.content or "",
+                            "tool_calls": [
+                                {
+                                    "id": tc.id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": tc.name,
+                                        "arguments": tc.raw_arguments
+                                        or json.dumps(tc.arguments),
+                                    },
+                                }
+                                for tc in response.tool_calls
+                            ],
+                        }
+                    )
 
                 for tc in response.tool_calls:
                     spec = tool_map.get(tc.name)
@@ -363,3 +366,62 @@ class HarnessRunner:
         finally:
             if owns_conn:
                 conn.close()
+
+
+def run_harness(
+    env_name: str,
+    seed: int = 42,
+    fault_config: Any = None,
+    config_path: str = "config.yaml",
+    live_olostep: bool = False,
+    logger: Any = None,
+) -> Any:
+    """Run a single harness-protected trial and return its ``TrialResult``."""
+    from datetime import datetime, timezone
+
+    from core.baseline_runner import _build_env, _coerce_fault_config
+    from core.config import load_settings
+    from eval.logger import TrialResult
+
+    settings = load_settings(config_path=config_path)
+    llm = LLMClient(settings=settings)
+    resolved_fault_config = _coerce_fault_config(fault_config, seed=seed)
+    env, olostep_client = _build_env(
+        env_name=env_name,
+        fault_config=resolved_fault_config,
+        settings=settings,
+        live_olostep=live_olostep,
+    )
+    start_time = time.perf_counter()
+    timestamp = datetime.now(timezone.utc).isoformat()
+    try:
+        runner = HarnessRunner(settings=settings, llm=llm)
+        result = runner.run(env, run_id=f"harness-{env_name}-{seed}-{uuid.uuid4().hex[:8]}")
+        latency_s = round(time.perf_counter() - start_time, 4)
+
+        trial_result = TrialResult(
+            run_id=result["run_id"],
+            timestamp=timestamp,
+            runner="harness",
+            env_name=env.name,
+            seed=seed,
+            passed=bool(result["passed"]),
+            reasons=[str(r) for r in result.get("reasons", [])],
+            duplicate_actions=int(result.get("duplicate_actions", 0)),
+            tool_calls=int(result.get("tool_calls", 0)),
+            tokens_used=int(result.get("tokens_used", 0)),
+            olostep_credits_used=float(result.get("olostep_credits_used", 0.0)),
+            goal_change_adapted=bool(result.get("goal_change_adapted", False)),
+            trace=list(result.get("trace", [])),
+            fault_config=env.fault_config.model_dump(),
+            latency_s=latency_s,
+            live_olostep=live_olostep,
+        )
+        if logger is not None:
+            logger.log(trial_result)
+        return trial_result
+    finally:
+        if olostep_client is not None:
+            olostep_client.close()
+        if getattr(env, "_owns_conn", False):
+            env.conn.close()

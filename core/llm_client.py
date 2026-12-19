@@ -3,12 +3,69 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 
-from openai import OpenAI
+from openai import APIConnectionError, APITimeoutError, OpenAI, RateLimitError
 from pydantic import BaseModel, Field
 
 from core.config import Settings
+
+_TRANSIENT_BACKOFF_SECONDS = (1.0, 2.0, 4.0)
+_RATE_LIMIT_BACKOFF_SECONDS = (15.0, 30.0, 60.0, 60.0)
+_DEFAULT_PACE_SECONDS = 2.0
+_NO_THINKING_EXTRA_BODY = {"chat_template_kwargs": {"enable_thinking": False}}
+
+
+def _is_rate_limit_error(exc: BaseException) -> bool:
+    """Return True for HTTP 429 / RateLimitError."""
+    if isinstance(exc, RateLimitError):
+        return True
+    if getattr(exc, "status_code", None) == 429:
+        return True
+    text = str(exc).lower()
+    return "error code: 429" in text or "rate limit" in text
+
+
+def _retry_after_seconds(exc: BaseException) -> float | None:
+    """Parse the numeric Retry-After header from an OpenAI API error if present."""
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None)
+    if not headers:
+        return None
+    raw = headers.get("retry-after") or headers.get("Retry-After")
+    if raw is None:
+        return None
+    try:
+        delay = float(raw)
+        return delay if delay >= 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_transient_llm_error(exc: BaseException) -> bool:
+    """Return True for transient HTTP 503/429/rate-limit/timeout/connection errors."""
+    if isinstance(exc, (APITimeoutError, APIConnectionError)):
+        return True
+    status_code = getattr(exc, "status_code", None)
+    if status_code in (429, 503):
+        return True
+    name = type(exc).__name__.lower()
+    text = str(exc).lower()
+    return (
+        "ratelimit" in name
+        or "rate limit" in text
+        or "timeout" in name
+        or "connection" in name
+        or "error code: 429" in text
+        or "error code: 503" in text
+        or "service unavailable" in text
+    )
+
+
+def _is_unsupported_extra_body_error(exc: BaseException) -> bool:
+    """Return True when the provider rejects ``chat_template_kwargs`` / ``extra_body``."""
+    return getattr(exc, "status_code", None) in (400, 422)
 
 
 class ParsedToolCall(BaseModel):
@@ -36,6 +93,7 @@ class LLMResponse(BaseModel):
     usage: TokenUsage = Field(default_factory=TokenUsage)
     finish_reason: str | None = None
     model: str
+    raw_message_dict: dict[str, Any] | None = None
 
 
 def _parse_tool_arguments(raw_arguments: str) -> dict[str, Any]:
@@ -73,6 +131,10 @@ class LLMClient:
 
     def __init__(self, settings: Settings, client: Any | None = None) -> None:
         self.settings = settings
+        self._disable_thinking_supported: bool = "nvidia" in (
+            settings.llm_base_url or ""
+        ).lower()
+        self._pace_seconds: float = _DEFAULT_PACE_SECONDS if client is None else 0.0
         if client is not None:
             self._client = client
         else:
@@ -80,7 +142,44 @@ class LLMClient:
             self._client = OpenAI(
                 api_key=api_key,
                 base_url=settings.llm_base_url,
+                timeout=45.0,
+                max_retries=0,
             )
+
+    def create_completion(self, **request_kwargs: Any) -> Any:
+        """Execute a raw chat completion with pacing, transient backoff, and 429 handling."""
+        rate_limit_attempt = 0
+        transient_attempt = 0
+        while True:
+            if self._pace_seconds > 0:
+                time.sleep(self._pace_seconds)
+            kwargs = dict(request_kwargs)
+            if self._disable_thinking_supported and "extra_body" not in kwargs:
+                kwargs["extra_body"] = dict(_NO_THINKING_EXTRA_BODY)
+            try:
+                return self._client.chat.completions.create(**kwargs)
+            except Exception as exc:
+                if (
+                    self._disable_thinking_supported
+                    and "extra_body" in kwargs
+                    and _is_unsupported_extra_body_error(exc)
+                ):
+                    self._disable_thinking_supported = False
+                    kwargs.pop("extra_body", None)
+                    continue
+                if _is_rate_limit_error(exc) and rate_limit_attempt < len(_RATE_LIMIT_BACKOFF_SECONDS):
+                    delay = _retry_after_seconds(exc)
+                    if delay is None:
+                        delay = _RATE_LIMIT_BACKOFF_SECONDS[rate_limit_attempt]
+                    rate_limit_attempt += 1
+                    time.sleep(delay)
+                    continue
+                if _is_transient_llm_error(exc) and transient_attempt < len(_TRANSIENT_BACKOFF_SECONDS):
+                    delay = _TRANSIENT_BACKOFF_SECONDS[transient_attempt]
+                    transient_attempt += 1
+                    time.sleep(delay)
+                    continue
+                raise
 
     def chat_with_tools(
         self,
@@ -98,7 +197,7 @@ class LLMClient:
             request_kwargs["tools"] = tools
             request_kwargs["tool_choice"] = tool_choice
 
-        raw_response = self._client.chat.completions.create(**request_kwargs)
+        raw_response = self.create_completion(**request_kwargs)
         choice = raw_response.choices[0]
         message = choice.message
 
@@ -115,10 +214,16 @@ class LLMClient:
                 )
             )
 
+        raw_msg_dict = (
+            message.model_dump(exclude_none=True)
+            if hasattr(message, "model_dump")
+            else None
+        )
         return LLMResponse(
             content=getattr(message, "content", None),
             tool_calls=parsed_calls,
             usage=_extract_usage(getattr(raw_response, "usage", None)),
             finish_reason=getattr(choice, "finish_reason", None),
             model=getattr(raw_response, "model", None) or self.settings.model,
+            raw_message_dict=raw_msg_dict,
         )

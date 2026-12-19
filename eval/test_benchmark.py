@@ -30,8 +30,8 @@ _SCOREBOARD_PRINTED = False
 def _make_chaos_config(seed: int = SEED) -> FaultConfig:
     """Build the shared deterministic chaos FaultConfig for both runners."""
     return FaultConfig(
-        timeout_after_write=True,
-        random_500=True,
+        timeout_after_write=1.0,
+        random_500=0.2,
         stale_read=True,
         mid_run_goal_change=True,
         seed=seed,

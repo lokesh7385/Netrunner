@@ -81,7 +81,9 @@ class Ledger:
         self._upsert("pending_steps", "subtask", self.pending_steps)
         self._upsert("ambiguities", "fact", self.ambiguities)
 
-    def update_goal(self, goal_event: Any) -> dict[str, Any]:
+    def update_goal(
+        self, goal_event: Any, *, allow_null_clear: bool = False
+    ) -> dict[str, Any]:
         """Merge a mid-run goal/constraint update and bump ``goal_version``.
 
         Completed steps are preserved so prior valid work is never lost.
@@ -118,7 +120,11 @@ class Ledger:
         for k, v in incoming_goal.items():
             if k in {"task", "goal_version"}:
                 continue
-            if v is None and merged_constraints.get(k) is not None:
+            if (
+                not allow_null_clear
+                and v is None
+                and merged_constraints.get(k) is not None
+            ):
                 raise ValueError(
                     f"Cannot overwrite existing non-null constraint {k!r} with None."
                 )

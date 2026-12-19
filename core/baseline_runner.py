@@ -128,7 +128,7 @@ class BaselineRunner:
                 request_kwargs["tools"] = openai_tools
                 request_kwargs["tool_choice"] = "auto"
 
-            raw_response = self.llm._client.chat.completions.create(**request_kwargs)
+            raw_response = self.llm.create_completion(**request_kwargs)
             choice = raw_response.choices[0]
             raw_message = choice.message
             usage = _extract_usage(getattr(raw_response, "usage", None))
