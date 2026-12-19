@@ -1,44 +1,315 @@
-"""Deterministic idempotency & reconcile-on-ambiguity middleware (Step 3 stub)."""
+"""Task-agnostic idempotency and reconcile-on-ambiguity middleware."""
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
 import sqlite3
+import unicodedata
 from typing import Any, Callable
+
+STATUS_IN_FLIGHT = "IN_FLIGHT"
+STATUS_COMMITTED = "COMMITTED"
+STATUS_UNKNOWN_OUTCOME = "UNKNOWN_OUTCOME"
+STATUS_FAILED = "FAILED"
+
+AMBIGUOUS_ERROR_CODES = frozenset(
+    {
+        "TIMEOUT_GATEWAY_504",
+        "GATEWAY_TIMEOUT",
+        "TIMEOUT",
+        "UNKNOWN_OUTCOME",
+        "CONNECTION_RESET",
+    }
+)
+
+
+def _normalize_value(value: Any) -> Any:
+    """Apply NFKC normalization, strip zero-width chars, and canonicalize types."""
+    if isinstance(value, str):
+        cleaned = unicodedata.normalize("NFKC", value)
+        cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
+        return " ".join(cleaned.strip().split())
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Non-finite float not allowed in tool arguments: {value!r}")
+        return int(value) if value.is_integer() else value
+    if isinstance(value, dict):
+        return {
+            str(k): _normalize_value(v)
+            for k, v in sorted(value.items(), key=lambda pair: str(pair[0]))
+        }
+    if isinstance(value, (list, tuple)):
+        return [_normalize_value(item) for item in value]
+    return str(value)
+
+
+def canonical_json(payload: dict[str, Any]) -> str:
+    """Serialize a dict into deterministic canonical JSON."""
+    return json.dumps(
+        _normalize_value(payload),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+
+
+def _is_ambiguous_result(result: dict[str, Any]) -> bool:
+    """Return True when a tool result represents an ambiguous/timeout outcome."""
+    if result.get("status") != "error":
+        return False
+    err = str(result.get("error", "")).upper()
+    if err in AMBIGUOUS_ERROR_CODES or "TIMEOUT" in err or "UNKNOWN_OUTCOME" in err:
+        return True
+    msg = str(result.get("message", "")).lower()
+    return "timed out" in msg or "outcome unknown" in msg
+
+
+def _is_ambiguous_exception(exc: BaseException) -> bool:
+    """Treat timeouts and unexpected execution exceptions as ambiguous outcomes."""
+    name = type(exc).__name__.lower()
+    text = str(exc).lower()
+    return any(
+        token in name or token in text
+        for token in ("timeout", "connection", "reset", "eof", "brokenpipe", "504")
+    )
+
+
+def _record_matches_key_args(record: Any, key_args: dict[str, Any]) -> bool:
+    """Return True only on exact typed field match with non-negative record status."""
+    if not key_args or not isinstance(record, dict):
+        return False
+
+    non_empty_args = {
+        str(k): _normalize_value(v)
+        for k, v in key_args.items()
+        if v is not None and str(_normalize_value(v)).strip() != ""
+    }
+    if not non_empty_args:
+        return False
+
+    norm_record = {str(k): _normalize_value(v) for k, v in record.items()}
+    if "status" in norm_record:
+        status_val = str(norm_record["status"]).strip().lower()
+        if status_val in {"error", "failed", "failure", "rejected", "cancelled", "canceled", "pending", "unknown"}:
+            return False
+
+    return all(
+        k in norm_record and norm_record[k] == val
+        for k, val in non_empty_args.items()
+    )
+
+
+def _extract_candidate_records(read_result: Any) -> list[dict[str, Any]]:
+    """Collect dicts from a read-only tool response for generic reconciliation."""
+    candidates: list[dict[str, Any]] = []
+    if isinstance(read_result, dict):
+        for key, value in read_result.items():
+            if key in {"status", "error", "message"}:
+                continue
+            if isinstance(value, list):
+                for item in value:
+                    if isinstance(item, dict):
+                        candidates.append(item)
+            elif isinstance(value, dict):
+                candidates.append(value)
+    elif isinstance(read_result, list):
+        for item in read_result:
+            if isinstance(item, dict):
+                candidates.append(item)
+    return candidates
 
 
 class ToolMiddleware:
-    """Wraps environment tool execution with idempotency and ambiguity reconciliation.
-
-    TODO (Step 3):
-        - Compute deterministic idempotency keys from ``(run_id, tool_name, canonical_args)``.
-        - Persist pending/succeeded/ambiguous status in ``idempotency_keys``.
-        - Short-circuit duplicate mutating calls by returning the cached response.
-        - Trigger a read-only reconciliation hook after ``timeout_after_write`` ambiguity.
-        - Retry transient 500 errors up to ``retry_limit`` with bounded backoff.
-    """
+    """Wraps environment tool calls with idempotency and reconcile-on-ambiguity guards."""
 
     def __init__(
         self,
         conn: sqlite3.Connection,
         run_id: str,
         retry_limit: int,
+        allowed_tools: set[str] | frozenset[str] | None = None,
     ) -> None:
         self.conn = conn
         self.run_id = run_id
-        self.retry_limit = retry_limit
+        self.retry_limit = int(retry_limit)
+        self.allowed_tools = set(allowed_tools) if allowed_tools is not None else None
+        self._pending_args: dict[str, dict[str, Any]] = {}
 
-    def make_idempotency_key(self, tool_name: str, arguments: dict[str, Any]) -> str:
-        """Generate a deterministic idempotency key for a tool call."""
-        raise NotImplementedError("TODO (Step 3): implement make_idempotency_key().")
+    def make_idempotency_key(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        idempotency_fields: list[str] | None = None,
+        scope: str = "default",
+    ) -> tuple[str, str]:
+        """Return ``(idempotency_key, args_hash)`` using NFKC canonical JSON.
+
+        Uses ``idempotency_fields`` when provided and non-empty; otherwise hashes
+        the full canonical argument mapping.
+        """
+        if idempotency_fields:
+            selected = {
+                field: arguments[field]
+                for field in idempotency_fields
+                if field in arguments
+            }
+            payload = selected if selected else arguments
+        else:
+            payload = arguments
+
+        args_hash = hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+        key = f"{self.run_id}:{scope}:{tool_name}:{args_hash}"
+        return key, args_hash
+
+    def _get_row(self, idempotency_key: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM idempotency_keys WHERE idempotency_key = ?",
+            (idempotency_key,),
+        ).fetchone()
+
+    def _set_status(
+        self,
+        idempotency_key: str,
+        tool_name: str,
+        args_hash: str,
+        status: str,
+        response: dict[str, Any] | None = None,
+    ) -> None:
+        response_json = json.dumps(response, ensure_ascii=False) if response is not None else None
+        self.conn.execute(
+            """
+            INSERT INTO idempotency_keys
+                (idempotency_key, run_id, tool_name, args_hash, status, response_json, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+            ON CONFLICT(idempotency_key) DO UPDATE SET
+                status = excluded.status,
+                response_json = COALESCE(excluded.response_json, idempotency_keys.response_json),
+                updated_at = datetime('now')
+            """,
+            (idempotency_key, self.run_id, tool_name, args_hash, status, response_json),
+        )
+        self.conn.commit()
+
+    def get_unresolved_keys(self) -> list[dict[str, Any]]:
+        """Return all ``UNKNOWN_OUTCOME`` idempotency records for this run."""
+        rows = self.conn.execute(
+            """
+            SELECT idempotency_key, tool_name, args_hash, status, updated_at
+            FROM idempotency_keys
+            WHERE run_id = ? AND status = ?
+            ORDER BY updated_at ASC
+            """,
+            (self.run_id, STATUS_UNKNOWN_OUTCOME),
+        ).fetchall()
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            key = row["idempotency_key"]
+            results.append(
+                {
+                    "idempotency_key": key,
+                    "tool_name": row["tool_name"],
+                    "args_hash": row["args_hash"],
+                    "status": row["status"],
+                    "arguments": dict(self._pending_args.get(key, {})),
+                }
+            )
+        return results
+
+    def has_unresolved_ambiguities(self) -> bool:
+        """Return True if any mutating call has status ``UNKNOWN_OUTCOME``."""
+        return len(self.get_unresolved_keys()) > 0
+
+    def resolve_unknown_outcome(
+        self,
+        idempotency_key: str,
+        committed: bool,
+        evidence: dict[str, Any] | None = None,
+    ) -> None:
+        """Transition an ``UNKNOWN_OUTCOME`` row to ``COMMITTED`` or ``FAILED``."""
+        row = self._get_row(idempotency_key)
+        if row is None or row["status"] != STATUS_UNKNOWN_OUTCOME:
+            return
+        new_status = STATUS_COMMITTED if committed else STATUS_FAILED
+        payload = evidence if evidence is not None else {"reconciled": True, "committed": committed}
+        self._set_status(
+            idempotency_key=idempotency_key,
+            tool_name=row["tool_name"],
+            args_hash=row["args_hash"],
+            status=new_status,
+            response=payload,
+        )
+        self._pending_args.pop(idempotency_key, None)
+
+    def reconcile_from_read(
+        self,
+        read_tool_name: str,
+        read_result: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        """Inspect a read-only tool result to confirm any ``UNKNOWN_OUTCOME`` writes.
+
+        Only transitions a key to ``COMMITTED`` on positive evidence so a stale or
+        empty read never falsely unlocks a duplicate write.
+        """
+        if not isinstance(read_result, dict) or read_result.get("status") == "error":
+            return []
+        unresolved = self.get_unresolved_keys()
+        if not unresolved:
+            return []
+
+        candidates = _extract_candidate_records(read_result)
+        if not candidates:
+            return []
+
+        reconciled: list[dict[str, Any]] = []
+        for entry in unresolved:
+            key = entry["idempotency_key"]
+            key_args = entry["arguments"]
+            for rec in candidates:
+                if _record_matches_key_args(rec, key_args):
+                    evidence = {
+                        "status": "ok",
+                        "reconciled": True,
+                        "reconciled_by": read_tool_name,
+                        "matched_record": rec,
+                    }
+                    self.resolve_unknown_outcome(key, committed=True, evidence=evidence)
+                    reconciled.append(
+                        {
+                            "idempotency_key": key,
+                            "tool_name": entry["tool_name"],
+                            "committed": True,
+                            "reconciled_by": read_tool_name,
+                            "matched_record": rec,
+                        }
+                    )
+                    break
+        return reconciled
 
     def reconcile_on_ambiguity(
         self,
         tool_name: str,
         arguments: dict[str, Any],
         read_fn: Callable[[str, dict[str, Any]], dict[str, Any]],
+        idempotency_fields: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Determine whether an ambiguous mutating call actually committed."""
-        raise NotImplementedError("TODO (Step 3): implement reconcile_on_ambiguity().")
+        """Run a caller-supplied read-only reconciliation hook for an ambiguous call."""
+        key, _ = self.make_idempotency_key(
+            tool_name, arguments, idempotency_fields=idempotency_fields
+        )
+        read_result = read_fn(tool_name, arguments)
+        reconciled = self.reconcile_from_read(tool_name, read_result)
+        return {
+            "idempotency_key": key,
+            "reconciled": len(reconciled) > 0,
+            "read_result": read_result,
+            "matches": reconciled,
+        }
 
     def execute(
         self,
@@ -46,6 +317,134 @@ class ToolMiddleware:
         arguments: dict[str, Any],
         call_fn: Callable[[str, dict[str, Any]], dict[str, Any]],
         mutating: bool = False,
+        idempotency_fields: list[str] | None = None,
+        scope: str = "default",
     ) -> dict[str, Any]:
-        """Execute a tool call through idempotency, retry, and reconciliation guards."""
-        raise NotImplementedError("TODO (Step 3): implement ToolMiddleware.execute().")
+        """Execute a tool call with allowlist, idempotency, and ambiguity protection."""
+        if self.allowed_tools is not None and tool_name not in self.allowed_tools:
+            return {
+                "status": "error",
+                "error": "DISALLOWED_TOOL",
+                "message": f"Tool {tool_name!r} is not in the allowed tool list.",
+            }
+
+        if not isinstance(arguments, dict) or "_parse_error" in arguments:
+            return {
+                "status": "error",
+                "error": "INVALID_ARGS",
+                "message": "Tool arguments could not be parsed as valid JSON object.",
+            }
+
+        if not mutating:
+            try:
+                return call_fn(tool_name, arguments)
+            except Exception as exc:
+                if _is_ambiguous_exception(exc):
+                    return {
+                        "status": "error",
+                        "error": "TIMEOUT_GATEWAY_504",
+                        "message": f"Read call timed out: {exc}",
+                    }
+                return {
+                    "status": "error",
+                    "error": "TOOL_EXCEPTION",
+                    "message": str(exc),
+                }
+
+        try:
+            key, args_hash = self.make_idempotency_key(
+                tool_name,
+                arguments,
+                idempotency_fields=idempotency_fields,
+                scope=scope,
+            )
+        except ValueError as exc:
+            return {
+                "status": "error",
+                "error": "INVALID_ARGS",
+                "message": str(exc),
+            }
+
+        existing = self._get_row(key)
+        if existing is not None:
+            status = existing["status"]
+            if status == STATUS_COMMITTED:
+                cached = json.loads(existing["response_json"] or "{}")
+                cached["skipped_duplicate"] = True
+                cached["idempotency_key"] = key
+                return cached
+            if status == STATUS_UNKNOWN_OUTCOME:
+                return {
+                    "status": "error",
+                    "error": "RECONCILE_REQUIRED",
+                    "outcome": STATUS_UNKNOWN_OUTCOME,
+                    "blocked_blind_retry": True,
+                    "idempotency_key": key,
+                    "message": (
+                        f"Previous attempt for {tool_name} had UNKNOWN_OUTCOME. "
+                        "Blind retry blocked — call a read-only reconciliation tool first."
+                    ),
+                }
+
+        # Track key args (restricted to idempotency_fields when declared) for reconciliation.
+        if idempotency_fields:
+            key_args = {f: arguments[f] for f in idempotency_fields if f in arguments}
+        else:
+            key_args = dict(arguments)
+        self._pending_args[key] = key_args or dict(arguments)
+        self._set_status(key, tool_name, args_hash, STATUS_IN_FLIGHT)
+
+        try:
+            result = call_fn(tool_name, arguments)
+        except Exception as exc:
+            if _is_ambiguous_exception(exc):
+                self._set_status(key, tool_name, args_hash, STATUS_UNKNOWN_OUTCOME)
+                return {
+                    "status": "error",
+                    "error": "TIMEOUT_GATEWAY_504",
+                    "outcome": STATUS_UNKNOWN_OUTCOME,
+                    "reconcile_required": True,
+                    "idempotency_key": key,
+                    "message": f"Mutating tool raised an ambiguous exception; outcome unknown: {exc}",
+                }
+            self._set_status(key, tool_name, args_hash, STATUS_FAILED, response={"error": str(exc)})
+            self._pending_args.pop(key, None)
+            return {
+                "status": "error",
+                "error": "TOOL_EXCEPTION",
+                "idempotency_key": key,
+                "message": str(exc),
+            }
+
+        if not isinstance(result, dict):
+            self._set_status(key, tool_name, args_hash, STATUS_UNKNOWN_OUTCOME)
+            return {
+                "status": "error",
+                "error": "UNKNOWN_OUTCOME",
+                "outcome": STATUS_UNKNOWN_OUTCOME,
+                "reconcile_required": True,
+                "idempotency_key": key,
+                "message": "Mutating tool returned a non-dict response; outcome unknown.",
+            }
+
+        if _is_ambiguous_result(result):
+            self._set_status(key, tool_name, args_hash, STATUS_UNKNOWN_OUTCOME)
+            out = dict(result)
+            out["outcome"] = STATUS_UNKNOWN_OUTCOME
+            out["reconcile_required"] = True
+            out["idempotency_key"] = key
+            return out
+
+        if result.get("status") == "error":
+            # Never mark INTERNAL_500, OUT_OF_STOCK, NOT_FOUND, etc. as COMMITTED.
+            self._set_status(key, tool_name, args_hash, STATUS_FAILED, response=result)
+            self._pending_args.pop(key, None)
+            out = dict(result)
+            out["idempotency_key"] = key
+            return out
+
+        self._set_status(key, tool_name, args_hash, STATUS_COMMITTED, response=result)
+        self._pending_args.pop(key, None)
+        out = dict(result)
+        out["idempotency_key"] = key
+        return out
