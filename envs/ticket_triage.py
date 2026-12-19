@@ -146,7 +146,7 @@ class TicketTriageEnv(BaseEnv):
                     "required": ["ticket_id", "message"],
                 },
                 is_mutating=True,
-                idempotency_fields=["ticket_id", "message"],
+                idempotency_fields=["ticket_id"],
             ),
         ]
 
