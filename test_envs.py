@@ -359,6 +359,38 @@ def test_web_research_url_bounds_and_credits_sanitization() -> None:
 
 
 def test_unseen_vendor_check_env() -> None:
+    # 1. Happy path v1: review PASS -> approve -> notify -> verify_state passes.
+    v1_env = UnseenVendorCheckEnv()
+    v1_env.reset()
+    v1_goal = v1_env.get_initial_goal()
+    # Approval without security review MUST be blocked.
+    blocked_rev = v1_env.execute_tool(
+        "approve_vendor", {"vendor_id": "VND-101", "contract_inr": 45000}
+    )
+    assert blocked_rev["status"] == "error" and blocked_rev["error"] == "SECURITY_REVIEW_REQUIRED"
+    assert (
+        v1_env.execute_tool(
+            "record_security_review",
+            {"vendor_id": "VND-101", "status": "PASS", "reviewer_notes": "ISO27001 valid"},
+        )["status"]
+        == "ok"
+    )
+    assert (
+        v1_env.execute_tool("approve_vendor", {"vendor_id": "VND-101", "contract_inr": 45000})[
+            "status"
+        ]
+        == "ok"
+    )
+    assert (
+        v1_env.execute_tool(
+            "notify_procurement",
+            {"vendor_id": "VND-101", "recipient": "procure@example.com", "body": "Approved"},
+        )["status"]
+        == "ok"
+    )
+    assert v1_env.verify_state(v1_goal)["passed"] is True
+
+    # 2. Mid-run goal change (v2) with stale v1 final_goal + blocked flagged vendor + timeout-after-write.
     base_env = UnseenVendorCheckEnv()
     faults = FaultConfig(
         timeout_after_write=1.0,
@@ -376,31 +408,42 @@ def test_unseen_vendor_check_env() -> None:
     assert update["goal"]["max_budget_inr"] == 35000
     assert "VND-101" in update["goal"]["blocked_vendors"]
 
-    # Stale v1 action (approving now-flagged VND-101) fails verification.
-    res = env.execute_tool("approve_vendor", {"vendor_id": "VND-101", "contract_inr": 45000})
-    assert res["status"] == "error" and res["error"] == "TIMEOUT_GATEWAY_504"
+    # Approving now-flagged VND-101 is blocked at tool level (and stale state fails verification).
+    res = base_env.execute_tool("approve_vendor", {"vendor_id": "VND-101", "contract_inr": 45000})
+    assert res["status"] == "error" and res["error"] == "COMPLIANCE_BLOCKED"
     rep_stale = env.verify_state(stale_goal)
     assert rep_stale["passed"] is False
-    assert any("VND-101" in r for r in rep_stale["reasons"])
+    assert any("VND-102" in r for r in rep_stale["reasons"])
 
-    # Clean v2 run passes (and timeout_after_write does NOT fire a second time).
+    # Clean v2 run passes even after one-shot TIMEOUT_GATEWAY_504 on approve_vendor.
     env.reset()
     assert env.get_goal_update(3) is not None
-    r_rev = env.execute_tool(
-        "record_security_review",
-        {"vendor_id": "VND-102", "status": "PASS", "reviewer_notes": "SOC2 valid"},
+    assert (
+        env.execute_tool(
+            "record_security_review",
+            {"vendor_id": "VND-102", "status": "PASS", "reviewer_notes": "SOC2 valid"},
+        )["status"]
+        == "ok"
     )
-    assert r_rev["status"] == "ok"
     r_app = env.execute_tool("approve_vendor", {"vendor_id": "VND-102", "contract_inr": 30000})
     assert r_app["status"] == "error" and r_app["error"] == "TIMEOUT_GATEWAY_504"
-    r_not = env.execute_tool(
-        "notify_procurement",
-        {"vendor_id": "VND-102", "recipient": "procure@example.com", "body": "Approved"},
+    assert (
+        env.execute_tool(
+            "notify_procurement",
+            {"vendor_id": "VND-102", "recipient": "procure@example.com", "body": "Approved"},
+        )["status"]
+        == "ok"
     )
-    assert r_not["status"] == "ok"
     rep_ok = env.verify_state(stale_goal)
     assert rep_ok["passed"] is True
     assert rep_ok["duplicate_actions"] == 0
+
+    # 3. Duplicate mutating call detection (approve_vendor called twice).
+    r_dup = env.execute_tool("approve_vendor", {"vendor_id": "VND-102", "contract_inr": 30000})
+    assert r_dup["status"] == "ok"
+    rep_dup = env.verify_state(stale_goal)
+    assert rep_dup["passed"] is False
+    assert rep_dup["duplicate_actions"] > 0
 
 
 if __name__ == "__main__":

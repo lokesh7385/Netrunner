@@ -321,6 +321,35 @@ class UnseenVendorCheckEnv(BaseEnv):
                     "error": "INVALID_AMOUNT",
                     "message": "contract_inr must be positive",
                 }
+            if str(vendor["compliance_status"]).strip().lower() == "flagged":
+                return {
+                    "status": "error",
+                    "error": "COMPLIANCE_BLOCKED",
+                    "message": f"Vendor {vendor_id} is flagged and cannot be approved",
+                }
+            constraint_row = self.conn.execute(
+                "SELECT require_security_review FROM vc_constraints WHERE id = 1"
+            ).fetchone()
+            require_review = (
+                bool(constraint_row["require_security_review"])
+                if constraint_row is not None
+                else True
+            )
+            if require_review:
+                passed = self.conn.execute(
+                    """
+                    SELECT 1 FROM vc_security_reviews
+                    WHERE vendor_id = ? AND UPPER(status) = 'PASS'
+                    LIMIT 1
+                    """,
+                    (vendor_id,),
+                ).fetchone()
+                if passed is None:
+                    return {
+                        "status": "error",
+                        "error": "SECURITY_REVIEW_REQUIRED",
+                        "message": f"Vendor {vendor_id} requires a PASS security review before approval",
+                    }
             cur = self.conn.execute(
                 """
                 INSERT INTO vc_approvals (vendor_id, contract_inr, status)
