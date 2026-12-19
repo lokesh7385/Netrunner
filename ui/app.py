@@ -24,6 +24,7 @@ ENV_OPTIONS = [
     "ticket_triage",
     "unseen_vendor_check",
     "web_research",
+    "unseen_vendor_check",
 ]
 CONFIG_PATH = "config.yaml"
 
@@ -126,12 +127,23 @@ def _render_scoreboard(
         return
 
     # 1. Completion
-    comp_val = "PASS" if primary.get("passed") else "FAIL"
+    h_pass = bool(primary.get("passed"))
+    comp_val = "PASS" if h_pass else "FAIL"
     comp_delta: str | None = None
+    comp_color = "normal"
     if baseline is not None and harness is not None:
-        base_lbl = "PASS" if baseline.get("passed") else "FAIL"
-        comp_delta = f"vs Baseline: {base_lbl}"
-    c1.metric("Completion", comp_val, delta=comp_delta)
+        b_pass = bool(baseline.get("passed"))
+        base_lbl = "PASS" if b_pass else "FAIL"
+        if h_pass == b_pass:
+            comp_delta = f"Same as Baseline ({base_lbl})"
+            comp_color = "off"
+        elif h_pass and not b_pass:
+            comp_delta = f"Beat Baseline ({base_lbl} → PASS)"
+            comp_color = "normal"
+        else:
+            comp_delta = f"- Regressed vs Baseline ({base_lbl} → FAIL)"
+            comp_color = "normal"
+    c1.metric("Completion", comp_val, delta=comp_delta, delta_color=comp_color)
 
     # 2. Duplicate Actions
     dups_val = int(primary.get("duplicate_actions", 0) or 0)
@@ -142,15 +154,27 @@ def _render_scoreboard(
         "Duplicate Actions",
         dups_val,
         delta=dups_delta,
-        delta_color="inverse",
+        delta_color="inverse" if dups_delta not in (None, 0) else "off",
     )
 
     # 3. Goal-Change Adapted
-    gc_val = _format_goal_change(primary.get("goal_change_adapted"))
+    h_gc = primary.get("goal_change_adapted")
+    gc_val = _format_goal_change(h_gc)
     gc_delta: str | None = None
+    gc_color = "off"
     if baseline is not None and harness is not None:
-        gc_delta = f"vs Baseline: {_format_goal_change(baseline.get('goal_change_adapted'))}"
-    c3.metric("Goal-Change Adapted", gc_val, delta=gc_delta)
+        b_gc = baseline.get("goal_change_adapted")
+        base_gc_lbl = _format_goal_change(b_gc)
+        if h_gc == b_gc or h_gc is None or b_gc is None:
+            gc_delta = f"Baseline: {base_gc_lbl}"
+            gc_color = "off"
+        elif h_gc and not b_gc:
+            gc_delta = "Beat Baseline (No → Yes)"
+            gc_color = "normal"
+        else:
+            gc_delta = "- Regressed (Yes → No)"
+            gc_color = "normal"
+    c3.metric("Goal-Change Adapted", gc_val, delta=gc_delta, delta_color=gc_color)
 
     # 4. Tokens Used
     tokens_val = int(primary.get("tokens_used", 0) or 0)
@@ -161,20 +185,26 @@ def _render_scoreboard(
         "Tokens Used",
         tokens_val,
         delta=tokens_delta,
-        delta_color="inverse",
+        delta_color="inverse" if tokens_delta not in (None, 0) else "off",
     )
 
     # 5. Olostep Credits
     credits_val = float(primary.get("olostep_credits_used", 0.0) or 0.0)
     credits_delta: str | None = None
+    credits_color = "off"
     if baseline is not None and harness is not None:
         diff = credits_val - float(baseline.get("olostep_credits_used", 0.0) or 0.0)
-        credits_delta = f"{diff:+.2f}"
+        if abs(diff) < 1e-9:
+            credits_delta = "0.00 (tied)"
+            credits_color = "off"
+        else:
+            credits_delta = f"{diff:+.2f}"
+            credits_color = "inverse"
     c5.metric(
         "Olostep Credits",
         f"{credits_val:.2f}",
         delta=credits_delta,
-        delta_color="inverse",
+        delta_color=credits_color,
     )
 
 
@@ -322,7 +352,7 @@ def main() -> None:
             run_clicked = st.button(
                 "Run Comparison",
                 type="primary",
-                use_container_width=True,
+                width="stretch",
             )
 
     if run_clicked:
@@ -406,6 +436,72 @@ def main() -> None:
                 st.info(stub_reason)
             else:
                 st.info("Click **Run Comparison** to run the Harness agent.")
+
+    st.divider()
+    _render_history()
+
+
+def _render_history() -> None:
+    """Render aggregated Benchmark History from eval/logs/trials.db."""
+    st.subheader("Benchmark History (`eval/logs/trials.db`)")
+    try:
+        trials = TrialLogger().load_all()
+    except Exception as exc:
+        st.caption(f"No history available yet ({exc}).")
+        return
+
+    if not trials:
+        st.info("No logged trials yet. Run a comparison above to populate the history chart.")
+        return
+
+    base_rows = [t for t in trials if t.get("runner") == "baseline"]
+    harn_rows = [t for t in trials if t.get("runner") == "harness"]
+
+    def _rate(rows: list[dict[str, Any]]) -> float:
+        return (sum(1 for r in rows if r.get("passed")) / len(rows) * 100.0) if rows else 0.0
+
+    def _avg_dups(rows: list[dict[str, Any]]) -> float:
+        return (sum(int(r.get("duplicate_actions", 0) or 0) for r in rows) / len(rows)) if rows else 0.0
+
+    b_pass, h_pass = _rate(base_rows), _rate(harn_rows)
+    b_dup, h_dup = _avg_dups(base_rows), _avg_dups(harn_rows)
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Total Logged Runs", len(trials))
+    m2.metric("Baseline Pass Rate", f"{b_pass:.0f}%", delta=f"{len(base_rows)} run(s)", delta_color="off")
+    m3.metric("Harness Pass Rate", f"{h_pass:.0f}%", delta=f"{h_pass - b_pass:+.0f}% vs Baseline" if base_rows and harn_rows else None)
+    m4.metric(
+        "Avg Duplicates (Harness)",
+        f"{h_dup:.2f}",
+        delta=f"{h_dup - b_dup:+.2f} vs Baseline" if base_rows and harn_rows else None,
+        delta_color="inverse" if base_rows and harn_rows and abs(h_dup - b_dup) > 1e-9 else "off",
+    )
+
+    chart_l, chart_r = st.columns(2)
+    with chart_l:
+        st.caption("Pass Rate (%) — Baseline vs. Harness")
+        st.bar_chart({"Pass Rate (%)": {"Baseline": round(b_pass, 1), "Harness": round(h_pass, 1)}})
+    with chart_r:
+        st.caption("Avg Duplicate Actions — Lower is Better")
+        st.bar_chart({"Avg Duplicates": {"Baseline": round(b_dup, 2), "Harness": round(h_dup, 2)}})
+
+    with st.expander(f"All Logged Runs ({len(trials)})", expanded=False):
+        table_rows = [
+            {
+                "Runner": t.get("runner"),
+                "Env": t.get("env_name"),
+                "Seed": t.get("seed"),
+                "Passed": "PASS" if t.get("passed") else "FAIL",
+                "Duplicates": t.get("duplicate_actions", 0),
+                "Tool Calls": t.get("tool_calls", 0),
+                "Tokens": t.get("tokens_used", 0),
+                "Goal Adapted": _format_goal_change(t.get("goal_change_adapted")),
+                "Latency (s)": t.get("latency_s", 0.0),
+                "Run ID": t.get("run_id"),
+            }
+            for t in trials
+        ]
+        st.dataframe(table_rows, width="stretch", hide_index=True)
 
 
 if __name__ == "__main__":
