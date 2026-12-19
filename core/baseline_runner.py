@@ -18,6 +18,7 @@ from envs.event_coordinator import EventCoordinatorEnv
 from envs.fault_injector import FaultInjector
 from envs.order_refund import OrderRefundEnv
 from envs.ticket_triage import TicketTriageEnv
+from envs.unseen_vendor_check import UnseenVendorCheckEnv
 from envs.web_research import WebResearchEnv
 from eval.logger import TrialLogger, TrialResult
 
@@ -49,6 +50,8 @@ def _build_env(
         raw_env = OrderRefundEnv(fault_config=fault_config)
     elif env_name == "ticket_triage":
         raw_env = TicketTriageEnv(fault_config=fault_config)
+    elif env_name == "unseen_vendor_check":
+        raw_env = UnseenVendorCheckEnv(fault_config=fault_config)
     elif env_name == "web_research":
         olostep_client = OlostepClient(settings=settings, live_olostep=live_olostep)
         raw_env = WebResearchEnv(
@@ -58,7 +61,7 @@ def _build_env(
     else:
         raise ValueError(
             f"Unknown env_name {env_name!r}. Expected one of: "
-            "event_coordinator, order_refund, ticket_triage, web_research."
+            "event_coordinator, order_refund, ticket_triage, web_research, unseen_vendor_check."
         )
     return FaultInjector(raw_env, fault_config=fault_config), olostep_client
 

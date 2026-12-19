@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from typing import Any
 
@@ -136,28 +137,42 @@ class LLMClient:
         ).lower()
         self._pace_seconds: float = _DEFAULT_PACE_SECONDS if client is None else 0.0
         if client is not None:
+            self._clients: list[Any] = [client]
             self._client = client
         else:
-            api_key = settings.require_api_key()
-            self._client = OpenAI(
-                api_key=api_key,
-                base_url=settings.llm_base_url,
-                timeout=45.0,
-                max_retries=0,
-            )
+            raw_keys = os.getenv("LLM_API_KEYS", "")
+            keys = [k.strip() for k in raw_keys.split(",") if k.strip()]
+            if not keys:
+                keys = [settings.require_api_key()]
+            self._clients = [
+                OpenAI(
+                    api_key=key,
+                    base_url=settings.llm_base_url,
+                    timeout=45.0,
+                    max_retries=0,
+                )
+                for key in keys
+            ]
+            self._client = self._clients[0]
+        self._client_idx = 0
 
     def create_completion(self, **request_kwargs: Any) -> Any:
-        """Execute a raw chat completion with pacing, transient backoff, and 429 handling."""
+        """Execute a raw chat completion with key rotation, pacing, transient backoff, and 429 handling."""
         rate_limit_attempt = 0
         transient_attempt = 0
+        key_switches_on_429 = 0
         while True:
             if self._pace_seconds > 0:
                 time.sleep(self._pace_seconds)
+            active_client = self._clients[self._client_idx % len(self._clients)]
+            self._client = active_client
+            if len(self._clients) > 1:
+                self._client_idx = (self._client_idx + 1) % len(self._clients)
             kwargs = dict(request_kwargs)
             if self._disable_thinking_supported and "extra_body" not in kwargs:
                 kwargs["extra_body"] = dict(_NO_THINKING_EXTRA_BODY)
             try:
-                return self._client.chat.completions.create(**kwargs)
+                return active_client.chat.completions.create(**kwargs)
             except Exception as exc:
                 if (
                     self._disable_thinking_supported
@@ -168,6 +183,10 @@ class LLMClient:
                     kwargs.pop("extra_body", None)
                     continue
                 if _is_rate_limit_error(exc):
+                    if len(self._clients) > 1 and key_switches_on_429 < len(self._clients) - 1:
+                        key_switches_on_429 += 1
+                        continue
+                    key_switches_on_429 = 0
                     if rate_limit_attempt < len(_RATE_LIMIT_BACKOFF_SECONDS):
                         delay = _retry_after_seconds(exc)
                         if delay is None:

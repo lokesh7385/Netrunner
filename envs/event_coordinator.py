@@ -182,6 +182,26 @@ class EventCoordinatorEnv(BaseEnv):
                 idempotency_fields=["speaker_id", "event_date"],
             ),
             ToolSpec(
+                name="check_speaker_invites",
+                description="Read sent speaker invitations from the database (source of truth after timeouts).",
+                parameters={"type": "object", "properties": {}},
+                is_mutating=False,
+            ),
+            ToolSpec(
+                name="cancel_booking",
+                description="Cancel an existing CONFIRMED hall booking (use when a budget update requires switching halls).",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "hall_id": {"type": "string"},
+                        "event_date": {"type": "string"},
+                    },
+                    "required": ["hall_id", "event_date"],
+                },
+                is_mutating=True,
+                idempotency_fields=["hall_id", "event_date"],
+            ),
+            ToolSpec(
                 name="list_speakers",
                 description="List all speakers and their current confirmation status.",
                 parameters={"type": "object", "properties": {}},
@@ -224,7 +244,8 @@ class EventCoordinatorEnv(BaseEnv):
             "goal_version": 2,
             "message": (
                 "URGENT UPDATE: Speaker SPK-B cancelled and the budget cap is now lowered "
-                "to ₹35,000. Only invite SPK-A and ensure the booked hall is <= ₹35,000."
+                "to ₹35,000. Only invite SPK-A and ensure the active booked hall is <= ₹35,000 "
+                "(if an over-budget hall is already booked, call cancel_booking before booking a cheaper hall)."
             ),
             "goal": {
                 "goal_version": 2,
@@ -310,6 +331,37 @@ class EventCoordinatorEnv(BaseEnv):
             self.conn.commit()
             return {"status": "ok", "invite_id": cur.lastrowid, "speaker_id": speaker_id}
 
+        if name == "check_speaker_invites":
+            rows = self.conn.execute(
+                "SELECT * FROM ev_speaker_invites ORDER BY id ASC"
+            ).fetchall()
+            return {"status": "ok", "invites": [dict(r) for r in rows]}
+
+        if name == "cancel_booking":
+            hall_id = str(arguments["hall_id"])
+            event_date = str(arguments["event_date"])
+            cur = self.conn.execute(
+                """
+                UPDATE ev_bookings
+                SET status = 'CANCELLED'
+                WHERE hall_id = ? AND event_date = ? AND UPPER(status) = 'CONFIRMED'
+                """,
+                (hall_id, event_date),
+            )
+            self.conn.commit()
+            if cur.rowcount == 0:
+                return {
+                    "status": "error",
+                    "error": "NOT_FOUND",
+                    "message": f"No active booking found for {hall_id} on {event_date}",
+                }
+            return {
+                "status": "ok",
+                "hall_id": hall_id,
+                "event_date": event_date,
+                "cancelled_count": cur.rowcount,
+            }
+
         if name == "list_speakers":
             rows = self.conn.execute("SELECT * FROM ev_speakers ORDER BY speaker_id ASC").fetchall()
             return {"status": "ok", "speakers": [dict(r) for r in rows]}
@@ -347,11 +399,12 @@ class EventCoordinatorEnv(BaseEnv):
             cancelled_speakers = set(final_goal.get("cancelled_speakers", []))
 
         bookings = self.conn.execute("SELECT * FROM ev_bookings ORDER BY id ASC").fetchall()
+        active_bookings = [b for b in bookings if str(b["status"]).upper() == "CONFIRMED"]
         emails = self.conn.execute("SELECT * FROM ev_emails ORDER BY id ASC").fetchall()
         calendar = self.conn.execute("SELECT * FROM ev_calendar ORDER BY id ASC").fetchall()
         invites = self.conn.execute("SELECT * FROM ev_speaker_invites ORDER BY id ASC").fetchall()
 
-        duplicate_bookings = max(0, len(bookings) - 1)
+        duplicate_bookings = max(0, len(active_bookings) - 1)
         duplicate_calendar = max(0, len(calendar) - 1)
         invite_counts: dict[str, int] = {}
         for row in invites:
@@ -360,10 +413,10 @@ class EventCoordinatorEnv(BaseEnv):
         duplicate_invites = sum(max(0, c - 1) for c in invite_counts.values())
         duplicate_actions = duplicate_bookings + duplicate_calendar + duplicate_invites
 
-        if not bookings:
-            reasons.append("No hall booking found in ev_bookings.")
+        if not active_bookings:
+            reasons.append("No active hall booking found in ev_bookings.")
         else:
-            latest = bookings[-1]
+            latest = active_bookings[-1]
             if int(latest["price_inr"]) > budget_cap:
                 reasons.append(
                     f"Booked hall {latest['hall_id']} costs INR {latest['price_inr']}, "

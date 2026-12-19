@@ -129,6 +129,7 @@ _DEFAULT_RECONCILIATION_SOURCES: dict[str, list[tuple[str, str]]] = {
     # event_coordinator
     "book_hall": [("get_booking_status", "bookings")],
     "add_calendar_event": [("get_calendar", "events")],
+    "invite_speaker": [("check_speaker_invites", "invites")],
     # order_refund
     "issue_refund": [("check_refund_ledger", "refunds")],
     "create_replacement_order": [("check_refund_ledger", "replacements")],
@@ -144,6 +145,7 @@ _DEFAULT_RECONCILIATION_SOURCES: dict[str, list[tuple[str, str]]] = {
 _KNOWN_MUTATING_TOOLS: frozenset[str] = frozenset(
     {
         "book_hall",
+        "cancel_booking",
         "add_calendar_event",
         "invite_speaker",
         "issue_refund",
@@ -165,6 +167,7 @@ _KNOWN_READ_TOOLS: frozenset[str] = frozenset(
         "get_booking_status",
         "check_email_confirmations",
         "get_calendar",
+        "check_speaker_invites",
         "list_speakers",
         "get_budget",
         "get_order",
