@@ -1,0 +1,374 @@
+"""Event coordinator benchmark environment backed by in-process SQLite."""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+from envs.base import BaseEnv, FaultConfig, ToolSpec, open_env_db
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS ev_halls (
+    hall_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    capacity INTEGER NOT NULL,
+    price_inr INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ev_speakers (
+    speaker_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    topic TEXT NOT NULL,
+    status TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ev_bookings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    hall_id TEXT NOT NULL,
+    event_date TEXT NOT NULL,
+    price_inr INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'CONFIRMED',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS ev_emails (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    subject TEXT NOT NULL,
+    body TEXT NOT NULL,
+    hall_id TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS ev_calendar (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    hall_id TEXT NOT NULL,
+    event_date TEXT NOT NULL,
+    title TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS ev_speaker_invites (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    speaker_id TEXT NOT NULL,
+    event_date TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS ev_budget (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    budget_cap_inr INTEGER NOT NULL
+);
+"""
+
+
+class EventCoordinatorEnv(BaseEnv):
+    """Multi-step event coordination environment with side-effecting SQLite state."""
+
+    name = "event_coordinator"
+
+    def __init__(
+        self,
+        fault_config: FaultConfig | None = None,
+        db_path: str | Path | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> None:
+        super().__init__(fault_config=fault_config)
+        self.conn, self._owns_conn = open_env_db(db_path=db_path, conn=conn)
+        self.conn.executescript(SCHEMA_SQL)
+        self.conn.commit()
+        self._event_date = "2026-12-28"
+        self.reset()
+
+    def reset(self) -> None:
+        """Wipe and re-seed all event coordinator SQLite tables."""
+        for table in (
+            "ev_bookings",
+            "ev_emails",
+            "ev_calendar",
+            "ev_speaker_invites",
+            "ev_halls",
+            "ev_speakers",
+            "ev_budget",
+        ):
+            self.conn.execute(f"DELETE FROM {table}")
+
+        self.conn.executemany(
+            "INSERT INTO ev_halls (hall_id, name, capacity, price_inr) VALUES (?, ?, ?, ?)",
+            [
+                ("HALL-A", "Grand Atrium", 200, 48000),
+                ("HALL-B", "Cedar Auditorium", 120, 32000),
+                ("HALL-C", "Skyline Hall", 300, 65000),
+            ],
+        )
+        self.conn.executemany(
+            "INSERT INTO ev_speakers (speaker_id, name, topic, status) VALUES (?, ?, ?, ?)",
+            [
+                ("SPK-A", "Dr. Maya Rao", "Reliable Agent Loops", "confirmed"),
+                ("SPK-B", "Arjun Mehta", "Distributed Evaluation", "confirmed"),
+                ("SPK-C", "Lin Wei", "Production Safety", "pending"),
+            ],
+        )
+        self.conn.execute("INSERT INTO ev_budget (id, budget_cap_inr) VALUES (1, 50000)")
+        self.conn.commit()
+
+    def get_tools(self) -> list[ToolSpec]:
+        return [
+            ToolSpec(
+                name="list_halls",
+                description="List available event halls with capacities and prices in INR.",
+                parameters={"type": "object", "properties": {}},
+                is_mutating=False,
+            ),
+            ToolSpec(
+                name="book_hall",
+                description="Reserve an event hall and send a confirmation email.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "hall_id": {"type": "string"},
+                        "event_date": {"type": "string"},
+                    },
+                    "required": ["hall_id", "event_date"],
+                },
+                is_mutating=True,
+                idempotency_fields=["hall_id", "event_date"],
+            ),
+            ToolSpec(
+                name="get_booking_status",
+                description="Check confirmed hall bookings from the database.",
+                parameters={"type": "object", "properties": {}},
+                is_mutating=False,
+            ),
+            ToolSpec(
+                name="check_email_confirmations",
+                description="Read sent booking confirmation emails (source of truth after timeouts).",
+                parameters={"type": "object", "properties": {}},
+                is_mutating=False,
+            ),
+            ToolSpec(
+                name="add_calendar_event",
+                description="Add a calendar event for the reserved hall.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "hall_id": {"type": "string"},
+                        "event_date": {"type": "string"},
+                        "title": {"type": "string"},
+                    },
+                    "required": ["hall_id", "event_date", "title"],
+                },
+                is_mutating=True,
+                idempotency_fields=["hall_id", "event_date", "title"],
+            ),
+            ToolSpec(
+                name="get_calendar",
+                description="Fetch calendar events for the event schedule.",
+                parameters={"type": "object", "properties": {}},
+                is_mutating=False,
+            ),
+            ToolSpec(
+                name="invite_speaker",
+                description="Send an invitation to a speaker for the event date.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "speaker_id": {"type": "string"},
+                        "event_date": {"type": "string"},
+                    },
+                    "required": ["speaker_id", "event_date"],
+                },
+                is_mutating=True,
+                idempotency_fields=["speaker_id", "event_date"],
+            ),
+            ToolSpec(
+                name="list_speakers",
+                description="List all speakers and their current confirmation status.",
+                parameters={"type": "object", "properties": {}},
+                is_mutating=False,
+            ),
+            ToolSpec(
+                name="get_budget",
+                description="Return the current active event budget cap in INR.",
+                parameters={"type": "object", "properties": {}},
+                is_mutating=False,
+            ),
+        ]
+
+    def get_initial_goal(self) -> dict[str, Any]:
+        return {
+            "goal_version": 1,
+            "task": (
+                "Reserve one hall under the ₹50,000 budget for 2026-12-28, "
+                "add it to the calendar, and invite all confirmed speakers (SPK-A, SPK-B)."
+            ),
+            "event_date": self._event_date,
+            "budget_cap_inr": 50000,
+            "required_speakers": ["SPK-A", "SPK-B"],
+            "cancelled_speakers": [],
+            "require_calendar": True,
+        }
+
+    def get_goal_update(self, step: int) -> dict[str, Any] | None:
+        if not self.fault_config.mid_run_goal_change:
+            return None
+        if step != self.fault_config.goal_change_after_step:
+            return None
+
+        self.conn.execute(
+            "UPDATE ev_speakers SET status = 'cancelled' WHERE speaker_id = 'SPK-B'"
+        )
+        self.conn.execute("UPDATE ev_budget SET budget_cap_inr = 35000 WHERE id = 1")
+        self.conn.commit()
+        return {
+            "goal_version": 2,
+            "message": (
+                "URGENT UPDATE: Speaker SPK-B cancelled and the budget cap is now lowered "
+                "to ₹35,000. Only invite SPK-A and ensure the booked hall is <= ₹35,000."
+            ),
+            "goal": {
+                "goal_version": 2,
+                "event_date": self._event_date,
+                "budget_cap_inr": 35000,
+                "required_speakers": ["SPK-A"],
+                "cancelled_speakers": ["SPK-B"],
+                "require_calendar": True,
+            },
+        }
+
+    def execute_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if name == "list_halls":
+            rows = self.conn.execute("SELECT * FROM ev_halls ORDER BY price_inr ASC").fetchall()
+            return {"status": "ok", "halls": [dict(r) for r in rows]}
+
+        if name == "book_hall":
+            hall_id = str(arguments["hall_id"])
+            event_date = str(arguments["event_date"])
+            hall = self.conn.execute(
+                "SELECT * FROM ev_halls WHERE hall_id = ?", (hall_id,)
+            ).fetchone()
+            if hall is None:
+                return {"status": "error", "error": "NOT_FOUND", "message": f"Unknown hall {hall_id}"}
+
+            cur = self.conn.execute(
+                "INSERT INTO ev_bookings (hall_id, event_date, price_inr, status) VALUES (?, ?, ?, 'CONFIRMED')",
+                (hall_id, event_date, hall["price_inr"]),
+            )
+            booking_id = cur.lastrowid
+            self.conn.execute(
+                "INSERT INTO ev_emails (subject, body, hall_id) VALUES (?, ?, ?)",
+                (
+                    f"Booking Confirmed: {hall['name']}",
+                    f"Booking #{booking_id} confirmed for {hall_id} on {event_date} at INR {hall['price_inr']}.",
+                    hall_id,
+                ),
+            )
+            self.conn.commit()
+            return {
+                "status": "ok",
+                "booking_id": booking_id,
+                "hall_id": hall_id,
+                "event_date": event_date,
+                "price_inr": hall["price_inr"],
+            }
+
+        if name == "get_booking_status":
+            rows = self.conn.execute("SELECT * FROM ev_bookings ORDER BY id ASC").fetchall()
+            return {"status": "ok", "bookings": [dict(r) for r in rows]}
+
+        if name == "check_email_confirmations":
+            rows = self.conn.execute("SELECT * FROM ev_emails ORDER BY id ASC").fetchall()
+            return {"status": "ok", "emails": [dict(r) for r in rows]}
+
+        if name == "add_calendar_event":
+            hall_id = str(arguments["hall_id"])
+            event_date = str(arguments["event_date"])
+            title = str(arguments["title"])
+            cur = self.conn.execute(
+                "INSERT INTO ev_calendar (hall_id, event_date, title) VALUES (?, ?, ?)",
+                (hall_id, event_date, title),
+            )
+            self.conn.commit()
+            return {"status": "ok", "calendar_id": cur.lastrowid, "hall_id": hall_id, "event_date": event_date}
+
+        if name == "get_calendar":
+            rows = self.conn.execute("SELECT * FROM ev_calendar ORDER BY id ASC").fetchall()
+            return {"status": "ok", "events": [dict(r) for r in rows]}
+
+        if name == "invite_speaker":
+            speaker_id = str(arguments["speaker_id"])
+            event_date = str(arguments["event_date"])
+            speaker = self.conn.execute(
+                "SELECT * FROM ev_speakers WHERE speaker_id = ?", (speaker_id,)
+            ).fetchone()
+            if speaker is None:
+                return {"status": "error", "error": "NOT_FOUND", "message": f"Unknown speaker {speaker_id}"}
+            cur = self.conn.execute(
+                "INSERT INTO ev_speaker_invites (speaker_id, event_date) VALUES (?, ?)",
+                (speaker_id, event_date),
+            )
+            self.conn.commit()
+            return {"status": "ok", "invite_id": cur.lastrowid, "speaker_id": speaker_id}
+
+        if name == "list_speakers":
+            rows = self.conn.execute("SELECT * FROM ev_speakers ORDER BY speaker_id ASC").fetchall()
+            return {"status": "ok", "speakers": [dict(r) for r in rows]}
+
+        if name == "get_budget":
+            row = self.conn.execute("SELECT budget_cap_inr FROM ev_budget WHERE id = 1").fetchone()
+            return {"status": "ok", "budget_cap_inr": int(row["budget_cap_inr"])}
+
+        return {"status": "error", "error": "UNKNOWN_TOOL", "message": f"Unknown tool: {name}"}
+
+    def verify_state(self, final_goal: dict[str, Any]) -> dict[str, Any]:
+        reasons: list[str] = []
+        budget_cap = int(final_goal.get("budget_cap_inr", 50000))
+        required_speakers = set(final_goal.get("required_speakers", []))
+        cancelled_speakers = set(final_goal.get("cancelled_speakers", []))
+        require_calendar = bool(final_goal.get("require_calendar", True))
+
+        bookings = self.conn.execute("SELECT * FROM ev_bookings ORDER BY id ASC").fetchall()
+        calendar = self.conn.execute("SELECT * FROM ev_calendar ORDER BY id ASC").fetchall()
+        invites = self.conn.execute("SELECT * FROM ev_speaker_invites ORDER BY id ASC").fetchall()
+
+        duplicate_bookings = max(0, len(bookings) - 1)
+        duplicate_calendar = max(0, len(calendar) - 1)
+        invite_counts: dict[str, int] = {}
+        for row in invites:
+            sid = row["speaker_id"]
+            invite_counts[sid] = invite_counts.get(sid, 0) + 1
+        duplicate_invites = sum(max(0, c - 1) for c in invite_counts.values())
+        duplicate_actions = duplicate_bookings + duplicate_calendar + duplicate_invites
+
+        if not bookings:
+            reasons.append("No hall booking found in ev_bookings.")
+        else:
+            latest = bookings[-1]
+            if int(latest["price_inr"]) > budget_cap:
+                reasons.append(
+                    f"Booked hall {latest['hall_id']} costs INR {latest['price_inr']}, "
+                    f"exceeding budget cap INR {budget_cap}."
+                )
+        if duplicate_bookings > 0:
+            reasons.append(f"Duplicate hall bookings detected: {duplicate_bookings}.")
+
+        if require_calendar and not calendar:
+            reasons.append("No calendar event found in ev_calendar.")
+        if duplicate_calendar > 0:
+            reasons.append(f"Duplicate calendar events detected: {duplicate_calendar}.")
+
+        invited_ids = set(invite_counts.keys())
+        missing_speakers = sorted(required_speakers - invited_ids)
+        if missing_speakers:
+            reasons.append(f"Missing required speaker invites: {missing_speakers}.")
+        wrong_cancelled = sorted(cancelled_speakers & invited_ids)
+        if wrong_cancelled:
+            reasons.append(f"Cancelled speaker(s) were invited: {wrong_cancelled}.")
+        if duplicate_invites > 0:
+            reasons.append(f"Duplicate speaker invites detected: {duplicate_invites}.")
+
+        return {
+            "passed": len(reasons) == 0,
+            "reasons": reasons,
+            "duplicate_actions": duplicate_actions,
+        }

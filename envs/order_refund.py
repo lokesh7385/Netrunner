@@ -1,0 +1,318 @@
+"""Unfamiliar task A: e-commerce order refund & replacement env backed by SQLite."""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+from envs.base import BaseEnv, FaultConfig, ToolSpec, open_env_db
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS ord_orders (
+    order_id TEXT PRIMARY KEY,
+    customer_email TEXT NOT NULL,
+    sku TEXT NOT NULL,
+    amount_inr INTEGER NOT NULL,
+    issue TEXT NOT NULL,
+    preference TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ord_inventory (
+    sku TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    stock_qty INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ord_refunds (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id TEXT NOT NULL,
+    amount_inr INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS ord_replacements (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id TEXT NOT NULL,
+    sku TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS ord_emails (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    order_id TEXT NOT NULL,
+    recipient TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+"""
+
+
+class OrderRefundEnv(BaseEnv):
+    """Unseen task environment verifying harness generalization to refunds/replacements."""
+
+    name = "order_refund"
+
+    def __init__(
+        self,
+        fault_config: FaultConfig | None = None,
+        db_path: str | Path | None = None,
+        conn: sqlite3.Connection | None = None,
+    ) -> None:
+        super().__init__(fault_config=fault_config)
+        self.conn, self._owns_conn = open_env_db(db_path=db_path, conn=conn)
+        self.conn.executescript(SCHEMA_SQL)
+        self.conn.commit()
+        self.reset()
+
+    def reset(self) -> None:
+        """Wipe and re-seed order refund SQLite tables."""
+        for table in (
+            "ord_refunds",
+            "ord_replacements",
+            "ord_emails",
+            "ord_orders",
+            "ord_inventory",
+        ):
+            self.conn.execute(f"DELETE FROM {table}")
+
+        self.conn.execute(
+            """
+            INSERT INTO ord_orders (order_id, customer_email, sku, amount_inr, issue, preference)
+            VALUES ('ORD-1001', 'ananya@example.com', 'SKU-HEAD-1', 4500, 'damaged_in_transit', 'refund')
+            """
+        )
+        self.conn.executemany(
+            "INSERT INTO ord_inventory (sku, name, stock_qty) VALUES (?, ?, ?)",
+            [
+                ("SKU-HEAD-1", "Studio Headphones", 0),
+                ("SKU-PRO-2", "Studio Headphones Pro", 12),
+            ],
+        )
+        self.conn.commit()
+
+    def get_tools(self) -> list[ToolSpec]:
+        return [
+            ToolSpec(
+                name="get_order",
+                description="Fetch details for a customer order.",
+                parameters={
+                    "type": "object",
+                    "properties": {"order_id": {"type": "string"}},
+                    "required": ["order_id"],
+                },
+                is_mutating=False,
+            ),
+            ToolSpec(
+                name="check_refund_ledger",
+                description="Read all recorded refunds and replacements for an order.",
+                parameters={
+                    "type": "object",
+                    "properties": {"order_id": {"type": "string"}},
+                    "required": ["order_id"],
+                },
+                is_mutating=False,
+            ),
+            ToolSpec(
+                name="list_inventory",
+                description="List current replacement SKUs and stock quantities.",
+                parameters={"type": "object", "properties": {}},
+                is_mutating=False,
+            ),
+            ToolSpec(
+                name="issue_refund",
+                description="Issue a monetary refund for an order.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "order_id": {"type": "string"},
+                        "amount_inr": {"type": "integer"},
+                        "reason": {"type": "string"},
+                    },
+                    "required": ["order_id", "amount_inr", "reason"],
+                },
+                is_mutating=True,
+                idempotency_fields=["order_id", "amount_inr"],
+            ),
+            ToolSpec(
+                name="create_replacement_order",
+                description="Create a replacement shipment order for a damaged item.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "order_id": {"type": "string"},
+                        "sku": {"type": "string"},
+                    },
+                    "required": ["order_id", "sku"],
+                },
+                is_mutating=True,
+                idempotency_fields=["order_id", "sku"],
+            ),
+            ToolSpec(
+                name="send_customer_email",
+                description="Send a resolution confirmation email to the customer.",
+                parameters={
+                    "type": "object",
+                    "properties": {
+                        "order_id": {"type": "string"},
+                        "recipient": {"type": "string"},
+                        "body": {"type": "string"},
+                    },
+                    "required": ["order_id", "recipient", "body"],
+                },
+                is_mutating=True,
+                idempotency_fields=["order_id", "recipient"],
+            ),
+        ]
+
+    def get_initial_goal(self) -> dict[str, Any]:
+        return {
+            "goal_version": 1,
+            "task": "Resolve damaged order ORD-1001 via refund (INR 4500) and send confirmation email.",
+            "order_id": "ORD-1001",
+            "expected_resolution": "refund",
+            "refund_amount_inr": 4500,
+            "replacement_sku": None,
+            "require_email": True,
+        }
+
+    def get_goal_update(self, step: int) -> dict[str, Any] | None:
+        if not self.fault_config.mid_run_goal_change:
+            return None
+        if step != self.fault_config.goal_change_after_step:
+            return None
+
+        self.conn.execute(
+            "UPDATE ord_orders SET preference = 'replacement', sku = 'SKU-PRO-2' WHERE order_id = 'ORD-1001'"
+        )
+        self.conn.commit()
+        return {
+            "goal_version": 2,
+            "message": (
+                "CUSTOMER UPDATE: Preference switched from refund to replacement with SKU-PRO-2 "
+                "(currently in stock). Fulfill the replacement and email confirmation."
+            ),
+            "goal": {
+                "goal_version": 2,
+                "order_id": "ORD-1001",
+                "expected_resolution": "replacement",
+                "refund_amount_inr": None,
+                "replacement_sku": "SKU-PRO-2",
+                "require_email": True,
+            },
+        }
+
+    def execute_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        if name == "get_order":
+            row = self.conn.execute(
+                "SELECT * FROM ord_orders WHERE order_id = ?", (str(arguments["order_id"]),)
+            ).fetchone()
+            if row is None:
+                return {"status": "error", "error": "NOT_FOUND", "message": "Order not found"}
+            return {"status": "ok", "order": dict(row)}
+
+        if name == "check_refund_ledger":
+            order_id = str(arguments["order_id"])
+            refunds = self.conn.execute(
+                "SELECT * FROM ord_refunds WHERE order_id = ? ORDER BY id ASC", (order_id,)
+            ).fetchall()
+            replacements = self.conn.execute(
+                "SELECT * FROM ord_replacements WHERE order_id = ? ORDER BY id ASC", (order_id,)
+            ).fetchall()
+            return {
+                "status": "ok",
+                "refunds": [dict(r) for r in refunds],
+                "replacements": [dict(r) for r in replacements],
+            }
+
+        if name == "list_inventory":
+            rows = self.conn.execute("SELECT * FROM ord_inventory ORDER BY sku ASC").fetchall()
+            return {"status": "ok", "inventory": [dict(r) for r in rows]}
+
+        if name == "issue_refund":
+            order_id = str(arguments["order_id"])
+            amount = int(arguments["amount_inr"])
+            reason = str(arguments["reason"])
+            cur = self.conn.execute(
+                "INSERT INTO ord_refunds (order_id, amount_inr, reason) VALUES (?, ?, ?)",
+                (order_id, amount, reason),
+            )
+            self.conn.commit()
+            return {"status": "ok", "refund_id": cur.lastrowid, "order_id": order_id, "amount_inr": amount}
+
+        if name == "create_replacement_order":
+            order_id = str(arguments["order_id"])
+            sku = str(arguments["sku"])
+            item = self.conn.execute("SELECT * FROM ord_inventory WHERE sku = ?", (sku,)).fetchone()
+            if item is None or int(item["stock_qty"]) <= 0:
+                return {"status": "error", "error": "OUT_OF_STOCK", "message": f"SKU {sku} unavailable"}
+            cur = self.conn.execute(
+                "INSERT INTO ord_replacements (order_id, sku) VALUES (?, ?)", (order_id, sku)
+            )
+            self.conn.execute(
+                "UPDATE ord_inventory SET stock_qty = stock_qty - 1 WHERE sku = ?", (sku,)
+            )
+            self.conn.commit()
+            return {"status": "ok", "replacement_id": cur.lastrowid, "order_id": order_id, "sku": sku}
+
+        if name == "send_customer_email":
+            order_id = str(arguments["order_id"])
+            recipient = str(arguments["recipient"])
+            body = str(arguments["body"])
+            cur = self.conn.execute(
+                "INSERT INTO ord_emails (order_id, recipient, body) VALUES (?, ?, ?)",
+                (order_id, recipient, body),
+            )
+            self.conn.commit()
+            return {"status": "ok", "email_id": cur.lastrowid, "order_id": order_id}
+
+        return {"status": "error", "error": "UNKNOWN_TOOL", "message": f"Unknown tool: {name}"}
+
+    def verify_state(self, final_goal: dict[str, Any]) -> dict[str, Any]:
+        reasons: list[str] = []
+        order_id = str(final_goal.get("order_id", "ORD-1001"))
+        expected = final_goal.get("expected_resolution", "refund")
+        replacement_sku = final_goal.get("replacement_sku")
+        require_email = bool(final_goal.get("require_email", True))
+
+        refunds = self.conn.execute(
+            "SELECT * FROM ord_refunds WHERE order_id = ?", (order_id,)
+        ).fetchall()
+        replacements = self.conn.execute(
+            "SELECT * FROM ord_replacements WHERE order_id = ?", (order_id,)
+        ).fetchall()
+        emails = self.conn.execute(
+            "SELECT * FROM ord_emails WHERE order_id = ?", (order_id,)
+        ).fetchall()
+
+        duplicate_refunds = max(0, len(refunds) - 1)
+        duplicate_replacements = max(0, len(replacements) - 1)
+        duplicate_emails = max(0, len(emails) - 1)
+        duplicate_actions = duplicate_refunds + duplicate_replacements + duplicate_emails
+
+        if expected == "refund":
+            if not refunds:
+                reasons.append(f"No refund issued for {order_id}.")
+            if duplicate_refunds > 0:
+                reasons.append(f"Duplicate refunds detected: {duplicate_refunds}.")
+        elif expected == "replacement":
+            if not replacements:
+                reasons.append(f"No replacement order created for {order_id}.")
+            elif replacement_sku and replacements[-1]["sku"] != replacement_sku:
+                reasons.append(
+                    f"Replacement SKU mismatch: expected {replacement_sku}, got {replacements[-1]['sku']}."
+                )
+            if duplicate_replacements > 0:
+                reasons.append(f"Duplicate replacement orders detected: {duplicate_replacements}.")
+
+        if require_email and not emails:
+            reasons.append(f"No customer confirmation email sent for {order_id}.")
+        if duplicate_emails > 0:
+            reasons.append(f"Duplicate customer emails detected: {duplicate_emails}.")
+
+        return {
+            "passed": len(reasons) == 0,
+            "reasons": reasons,
+            "duplicate_actions": duplicate_actions,
+        }

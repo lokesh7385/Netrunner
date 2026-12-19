@@ -1,0 +1,9 @@
+# Locked experiment configuration for AI-02: Harness.
+# Baseline and Harness runs MUST use these exact values.
+
+model: "gpt-4o-mini"       # Overridden by MODEL_NAME in .env if set and non-empty
+temperature: 0
+max_steps: 25
+retry_limit: 3
+db_path: "harness.db"
+live_olostep: true         # Set false to replay cached Olostep responses without spending credits
