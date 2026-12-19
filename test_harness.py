@@ -199,7 +199,8 @@ def test_middleware_canonicalization_and_error_states() -> None:
     )
     assert blocked["error"] == "RECONCILE_REQUIRED"
 
-    # Reconcile confirms committed -> subsequent call returns skipped_duplicate=True
+    # Reconcile confirms committed via explicit registered source -> COMMITTED
+    mw.register_reconciliation_source("write_op", "read_op", "items")
     matches = mw.reconcile_from_read("read_op", {"status": "ok", "items": [{"id": "t1"}]})
     assert len(matches) == 1
     row = conn.execute(
@@ -310,7 +311,7 @@ def test_reconcile_all_five_missing_paths() -> None:
             mutating=False,
         )
         assert read_res["status"] == "ok"
-        matches = mw.reconcile_from_read(read_tool, read_res)
+        matches = read_res.get("_reconciled") or mw.reconcile_from_read(read_tool, read_res)
         assert len(matches) == 1, f"{mut_tool} failed to reconcile via {read_tool}: {read_res}"
         assert matches[0]["idempotency_key"] == out["idempotency_key"]
         assert mw.has_unresolved_ambiguities() is False

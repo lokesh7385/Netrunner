@@ -15,7 +15,7 @@ from core.db import init_db
 from core.ledger import Ledger
 from core.llm_client import LLMClient
 from core.middleware import STATUS_UNKNOWN_OUTCOME, ToolMiddleware
-from core.verifier import Verifier
+from core.verifier import DEFAULT_MAX_CREDITS, DEFAULT_MAX_TOKENS, Verifier
 from envs.base import BaseEnv
 
 _SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
@@ -59,6 +59,39 @@ def _compact_tool_content(result: dict[str, Any], limit: int = _MAX_TOOL_CONTENT
     return json.dumps(payload, ensure_ascii=False)
 
 
+def _structural_step_summary(result: dict[str, Any], idempotency_key: str | None) -> str:
+    """Build a compact structural summary (status + IDs) without raw LLM free-text args."""
+    status = _sanitize_summary_text(result.get("status") or "ok", 24)
+    id_parts: list[str] = []
+    for k, v in sorted(result.items()):
+        if k.endswith("_id") and isinstance(v, (str, int)) and not isinstance(v, bool):
+            id_parts.append(f"{k}={_sanitize_summary_text(v, 32)}")
+    if idempotency_key:
+        id_parts.append(f"key={_sanitize_summary_text(idempotency_key[-12:], 16)}")
+    suffix = " " + " ".join(id_parts[:4]) if id_parts else ""
+    return f"status={status}{suffix}"
+
+
+def _merge_consecutive_user_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge adjacent role='user' messages to satisfy strict alternating-role providers."""
+    merged: list[dict[str, Any]] = []
+    for msg in messages:
+        if (
+            msg.get("role") == "user"
+            and merged
+            and merged[-1].get("role") == "user"
+        ):
+            prev_content = str(merged[-1].get("content") or "")
+            curr_content = str(msg.get("content") or "")
+            merged[-1] = {
+                "role": "user",
+                "content": f"{prev_content}\n\n{curr_content}".strip(),
+            }
+        else:
+            merged.append(msg)
+    return merged
+
+
 def _summarize_dropped_messages(dropped: list[dict[str, Any]], max_items: int = 12) -> list[str]:
     """Build compact, sanitized, zero-LLM-cost summary bullets for trimmed history turns."""
     bullets: list[str] = []
@@ -86,7 +119,11 @@ def _summarize_dropped_messages(dropped: list[dict[str, Any]], max_items: int = 
             bullets.append(f"-> {_sanitize_summary_text(raw, 60)}")
         elif role == "user":
             content = (msg.get("content") or "").strip()
-            if content and not content.startswith(_SUMMARY_PREFIX):
+            if (
+                content
+                and not content.startswith(_SUMMARY_PREFIX)
+                and not content.startswith("[MID-RUN GOAL UPDATE")
+            ):
                 bullets.append(f"note: {_sanitize_summary_text(content, 100)}")
     return bullets[-max_items:]
 
@@ -173,12 +210,14 @@ class HarnessRunner:
         settings: Settings,
         llm: LLMClient,
         conn: sqlite3.Connection | None = None,
-        max_tokens: int | None = None,
+        max_tokens: int | None = DEFAULT_MAX_TOKENS,
+        max_credits: float | None = DEFAULT_MAX_CREDITS,
     ) -> None:
         self.settings = settings
         self.llm = llm
         self._external_conn = conn
         self.max_tokens = max_tokens
+        self.max_credits = max_credits
 
     def _build_system_prompt(self, ledger: Ledger) -> str:
         return (
@@ -214,8 +253,8 @@ class HarnessRunner:
             dynamic_sources: dict[str, list[tuple[str, str]]] = {}
             for spec in tools:
                 reconcile_tool = getattr(spec, "reconcile_tool", None)
-                if reconcile_tool:
-                    reconcile_key = getattr(spec, "reconcile_key", None) or "*"
+                reconcile_key = getattr(spec, "reconcile_key", None)
+                if reconcile_tool and reconcile_key and reconcile_key != "*":
                     dynamic_sources[spec.name] = [(reconcile_tool, reconcile_key)]
 
             ledger = Ledger(conn, rid)
@@ -234,6 +273,7 @@ class HarnessRunner:
                 max_steps=self.settings.max_steps,
                 retry_limit=self.settings.retry_limit,
                 max_tokens=self.max_tokens,
+                max_credits=self.max_credits,
             )
 
             messages: list[dict[str, Any]] = [
@@ -261,7 +301,9 @@ class HarnessRunner:
 
             for step in range(1, self.settings.max_steps + 1):
                 steps_taken = step
-                within_budget, budget_reason = verifier.check_budget(step, tokens_used)
+                within_budget, budget_reason = verifier.check_budget(
+                    step, tokens_used, credits_used_total
+                )
                 if not within_budget:
                     budget_exceeded = True
                     final_report = {
@@ -317,15 +359,18 @@ class HarnessRunner:
                 else:
                     messages[1] = {"role": "user", "content": base_goal_content}
 
+                messages = _merge_consecutive_user_messages(messages)
                 response = self.llm.chat_with_tools(
                     messages=messages,
                     tools=openai_tools,
                     tool_choice="auto",
                 )
-                tokens_used += int(response.usage.total_tokens)
+                tokens_used += max(0, int(response.usage.total_tokens))
 
-                # Enforce token budget immediately after receiving usage (before verify_before_done).
-                within_budget_post, budget_reason_post = verifier.check_budget(step, tokens_used)
+                # Enforce token/credit budget immediately after receiving usage.
+                within_budget_post, budget_reason_post = verifier.check_budget(
+                    step, tokens_used, credits_used_total
+                )
                 if not within_budget_post:
                     budget_exceeded = True
                     final_report = {
@@ -358,9 +403,13 @@ class HarnessRunner:
                     if passed:
                         break
 
+                    safe_reasons = [
+                        _sanitize_summary_text(r, 200)
+                        for r in (report.get("reasons") or [])
+                    ]
                     feedback = (
                         "VERIFICATION FAILED — cannot finish yet. Fix these issues:\n"
-                        + "\n".join(f"- {r}" for r in report.get("reasons", []))
+                        + "\n".join(f"- {r}" for r in safe_reasons)
                     )
                     if response.content:
                         messages.append(
@@ -415,13 +464,13 @@ class HarnessRunner:
                     skipped_dup = bool(result.get("skipped_duplicate", False))
                     idem_key = result.get("idempotency_key")
 
-                    # Enforce retry budget on non-ambiguous failures (including dicts with only "error").
-                    if (
-                        (result.get("status") == "error" or bool(result.get("error")))
-                        and result.get("outcome") != STATUS_UNKNOWN_OUTCOME
-                        and not result.get("blocked_blind_retry")
-                    ):
-                        ok, retry_reason = verifier.record_retry(tc.name)
+                    # Enforce retry & episode failure caps (including blocked blind retries).
+                    is_error_result = result.get("status") == "error" or bool(result.get("error"))
+                    if is_error_result and result.get("outcome") != STATUS_UNKNOWN_OUTCOME:
+                        count_tool = not bool(result.get("blocked_blind_retry"))
+                        ok, retry_reason = verifier.record_retry(
+                            tc.name, count_towards_tool_retry=count_tool
+                        )
                         if not ok:
                             result = dict(result)
                             result["retry_budget_exhausted"] = True
@@ -437,10 +486,17 @@ class HarnessRunner:
                             }
 
                     # A successful call clears scattered transient failures for this tool.
-                    if result.get("status") != "error" and not result.get("error"):
+                    if not is_error_result:
                         verifier.record_success(tc.name)
 
-                    # Update ledger based on outcome.
+                    # Extract any pre-truncation reconciliation matches performed in middleware.
+                    reconciled_from_mw = (
+                        result.pop("_reconciled", None)
+                        if isinstance(result, dict)
+                        else None
+                    )
+
+                    # Update ledger based on outcome (structural summaries only, no raw free text).
                     if result.get("outcome") == STATUS_UNKNOWN_OUTCOME and idem_key:
                         ledger.add_ambiguity(
                             key=idem_key,
@@ -448,15 +504,19 @@ class HarnessRunner:
                             arguments=tc.arguments,
                             reason=str(result.get("error", "UNKNOWN_OUTCOME")),
                         )
-                    elif is_mutating and result.get("status") != "error" and not result.get("error"):
+                    elif is_mutating and not is_error_result:
                         ledger.record_completed_step(
                             step=step,
                             tool_name=tc.name,
-                            summary=json.dumps(tc.arguments, sort_keys=True),
+                            summary=_structural_step_summary(result, idem_key),
                             idempotency_key=idem_key,
                         )
-                    elif not is_mutating and result.get("status") != "error" and not result.get("error"):
-                        reconciled = middleware.reconcile_from_read(tc.name, result)
+                    elif not is_mutating and not is_error_result:
+                        reconciled = (
+                            reconciled_from_mw
+                            if isinstance(reconciled_from_mw, list)
+                            else middleware.reconcile_from_read(tc.name, result)
+                        )
                         for rec in reconciled:
                             ledger.resolve_ambiguity(
                                 rec["idempotency_key"],

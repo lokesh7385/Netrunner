@@ -3,6 +3,9 @@
 *.local.env
 *.local.md
 .venv/
+DO_NOT_COMMIT.md
+.agents/skills/red-team-tools
+skills-lock.json
 
 # Python artifacts
 __pycache__/

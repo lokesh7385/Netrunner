@@ -4,15 +4,26 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import unicodedata
 from typing import Any
 
 VALID_ENTRY_TYPES = frozenset({"goal", "constraint", "fact", "subtask", "decision"})
 
 
 def _sanitize_ledger_line(value: Any, limit: int = 240) -> str:
-    """Flatten untrusted values into a single line so they cannot break ledger delimiters."""
-    text = " ".join(str(value).replace("\r", " ").replace("\n", " ").split())
+    """Strip bidi/zero-width (Cf) chars, flatten newlines, and escape delimiters."""
+    raw = str(value)
+    cleaned = "".join(ch for ch in raw if unicodedata.category(ch) != "Cf")
+    text = " ".join(cleaned.replace("\r", " ").replace("\n", " ").split())
     text = text.replace("===", "≡")
+    return text[:limit]
+
+
+def _sanitize_ledger_json(value: Any, limit: int = 1200) -> str:
+    """JSON-serialize then strip Cf chars and delimiter sequences."""
+    raw = json.dumps(value, sort_keys=True, ensure_ascii=False)
+    cleaned = "".join(ch for ch in raw if unicodedata.category(ch) != "Cf")
+    text = cleaned.replace("\r", " ").replace("\n", " ").replace("===", "≡")
     return text[:limit]
 
 
@@ -251,9 +262,9 @@ class Ledger:
         """Render a compact pinned ledger block injected into every LLM turn."""
         lines = [
             "=== PINNED STATE & GOAL LEDGER ===",
-            f"goal_version: {self.goal_version}",
-            f"active_goal: {json.dumps(self.current_goal, sort_keys=True, ensure_ascii=False)}",
-            f"constraints: {json.dumps(self.constraints, sort_keys=True, ensure_ascii=False)}",
+            f"goal_version: {_sanitize_ledger_line(self.goal_version, 32)}",
+            f"active_goal: {_sanitize_ledger_json(self.current_goal, 1200)}",
+            f"constraints: {_sanitize_ledger_json(self.constraints, 1200)}",
         ]
 
         if self.completed_steps:
@@ -261,7 +272,8 @@ class Ledger:
             lines.append("completed_steps:")
             for item in recent:
                 lines.append(
-                    f"  - [step {item['step']}] {_sanitize_ledger_line(item['tool'], 64)}: "
+                    f"  - [step {_sanitize_ledger_line(item['step'], 16)}] "
+                    f"{_sanitize_ledger_line(item['tool'], 64)}: "
                     f"{_sanitize_ledger_line(item['summary'], 200)}"
                 )
         else:
@@ -277,7 +289,7 @@ class Ledger:
             for key, info in self.ambiguities.items():
                 lines.append(
                     f"  - {_sanitize_ledger_line(info['tool'], 64)} "
-                    f"args={json.dumps(info['arguments'], sort_keys=True, ensure_ascii=False)} "
+                    f"args={_sanitize_ledger_json(info['arguments'], 400)} "
                     f"key={_sanitize_ledger_line(key, 160)} reason={_sanitize_ledger_line(info['reason'], 160)}"
                 )
 

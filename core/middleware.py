@@ -94,6 +94,11 @@ _RECONCILE_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
 }
 
 
+def _strict_equal(left: Any, right: Any) -> bool:
+    """Compare normalized values strictly so bool never equals int (True != 1)."""
+    return type(left) is type(right) and left == right
+
+
 def _record_matches_key_args(
     record: Any,
     key_args: dict[str, Any],
@@ -122,10 +127,10 @@ def _record_matches_key_args(
             return False
 
     for k, val in non_empty_args.items():
-        if k in norm_record and norm_record[k] == val:
+        if k in norm_record and _strict_equal(norm_record[k], val):
             continue
         aliases = _RECONCILE_FIELD_ALIASES.get(k, ())
-        if any(alias in norm_record and norm_record[alias] == val for alias in aliases):
+        if any(alias in norm_record and _strict_equal(norm_record[alias], val) for alias in aliases):
             continue
         return False
     return True
@@ -232,24 +237,23 @@ def _extract_scoped_candidates(
     mutating_tool_name: str,
     reconciliation_sources: dict[str, list[tuple[str, str]]],
 ) -> list[dict[str, Any]]:
-    """Return candidate records scoped to explicit (read_tool, key) pairs for known tools."""
+    """Return candidate records scoped strictly to explicit (read_tool, key) pairs.
+
+    Fails closed when no explicit non-wildcard mapping exists.
+    """
     allowed = reconciliation_sources.get(mutating_tool_name)
-    if allowed is not None:
-        candidates: list[dict[str, Any]] = []
-        for src_tool, resp_key in allowed:
-            if src_tool != read_tool_name:
-                continue
-            value = read_result.get(resp_key)
-            if resp_key == "*":
-                candidates.extend(_extract_candidate_records(read_result))
-            elif isinstance(value, list):
-                candidates.extend(item for item in value if isinstance(item, dict))
-            elif isinstance(value, dict):
-                candidates.append(value)
-        return candidates
-    if mutating_tool_name in _KNOWN_MUTATING_TOOLS or read_tool_name in _KNOWN_READ_TOOLS:
+    if not allowed:
         return []
-    return _extract_candidate_records(read_result)
+    candidates: list[dict[str, Any]] = []
+    for src_tool, resp_key in allowed:
+        if src_tool != read_tool_name or not resp_key or resp_key == "*":
+            continue
+        value = read_result.get(resp_key)
+        if isinstance(value, list):
+            candidates.extend(item for item in value if isinstance(item, dict))
+        elif isinstance(value, dict):
+            candidates.append(value)
+    return candidates
 
 
 def _scan_bad_values(value: Any, path: str = "arguments") -> str | None:
@@ -282,9 +286,14 @@ def _scan_bad_values(value: Any, path: str = "arguments") -> str | None:
 
 
 def _validate_against_schema(arguments: dict[str, Any], schema: dict[str, Any] | None) -> str | None:
-    """Validate arguments against a tool's JSON Schema (extra kwargs & bool-as-number)."""
+    """Validate arguments strictly against JSON Schema (required, types, enum, bounds, extras)."""
     if not isinstance(schema, dict):
         return None
+    required = schema.get("required")
+    if isinstance(required, list):
+        missing = [k for k in required if k not in arguments or arguments[k] is None]
+        if missing:
+            return f"Missing required argument(s): {missing}."
     props = schema.get("properties")
     if isinstance(props, dict) and schema.get("additionalProperties", False) is False:
         extra = sorted(set(arguments.keys()) - set(props.keys()))
@@ -296,8 +305,34 @@ def _validate_against_schema(arguments: dict[str, Any], schema: dict[str, Any] |
             if not isinstance(spec, dict):
                 continue
             expected_type = spec.get("type")
-            if expected_type in ("integer", "number") and isinstance(val, bool):
-                return f"Boolean value {val!r} is not allowed for numeric field {key!r}."
+            if expected_type == "integer":
+                if isinstance(val, bool) or not isinstance(val, int):
+                    return f"Field {key!r} must be an integer, got {type(val).__name__}."
+            elif expected_type == "number":
+                if isinstance(val, bool) or not isinstance(val, (int, float)):
+                    return f"Field {key!r} must be a number, got {type(val).__name__}."
+            elif expected_type == "string":
+                if not isinstance(val, str):
+                    return f"Field {key!r} must be a string, got {type(val).__name__}."
+            elif expected_type == "boolean":
+                if not isinstance(val, bool):
+                    return f"Field {key!r} must be a boolean, got {type(val).__name__}."
+            elif expected_type == "array":
+                if not isinstance(val, list):
+                    return f"Field {key!r} must be an array, got {type(val).__name__}."
+            elif expected_type == "object":
+                if not isinstance(val, dict):
+                    return f"Field {key!r} must be an object, got {type(val).__name__}."
+            enum_vals = spec.get("enum")
+            if isinstance(enum_vals, list) and not any(
+                _strict_equal(val, allowed_val) for allowed_val in enum_vals
+            ):
+                return f"Field {key!r} value {val!r} is not in allowed enum {enum_vals!r}."
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                if "minimum" in spec and val < spec["minimum"]:
+                    return f"Field {key!r} value {val!r} is below minimum {spec['minimum']!r}."
+                if "maximum" in spec and val > spec["maximum"]:
+                    return f"Field {key!r} value {val!r} exceeds maximum {spec['maximum']!r}."
     return None
 
 
@@ -585,9 +620,13 @@ class ToolMiddleware:
         read_tool: str,
         response_key: str | None = None,
     ) -> None:
-        """Register a dynamic ToolSpec.reconcile_tool mapping with zero core/ edits."""
+        """Register an explicit non-wildcard ToolSpec.reconcile_tool mapping."""
+        if not response_key or response_key == "*":
+            raise ValueError(
+                f"Wildcard or empty reconcile_key rejected for {mutating_tool!r} -> {read_tool!r}."
+            )
         existing = list(self.reconciliation_sources.get(mutating_tool, []))
-        pair = (read_tool, response_key or "*")
+        pair = (read_tool, response_key)
         if pair not in existing:
             existing.insert(0, pair)
         self.reconciliation_sources[mutating_tool] = existing
@@ -605,15 +644,15 @@ class ToolMiddleware:
         reconcile_key: str | None = None,
     ) -> dict[str, Any]:
         """Execute a tool call with allowlist, strict arg checks, idempotency, and truncation."""
-        if reconcile_tool:
-            self.register_reconciliation_source(tool_name, reconcile_tool, reconcile_key)
-
         if self.allowed_tools is not None and tool_name not in self.allowed_tools:
             return {
                 "status": "error",
                 "error": "DISALLOWED_TOOL",
                 "message": f"Tool {tool_name!r} is not in the allowed tool list.",
             }
+
+        if reconcile_tool and reconcile_key and reconcile_key != "*":
+            self.register_reconciliation_source(tool_name, reconcile_tool, reconcile_key)
 
         if not isinstance(arguments, dict) or "_parse_error" in arguments:
             return {
@@ -641,7 +680,7 @@ class ToolMiddleware:
 
         if not mutating:
             try:
-                return _truncate_tool_output(call_fn(tool_name, arguments))
+                raw_result = call_fn(tool_name, arguments)
             except Exception as exc:
                 if _is_ambiguous_exception(exc):
                     return {
@@ -654,6 +693,16 @@ class ToolMiddleware:
                     "error": "TOOL_EXCEPTION",
                     "message": str(exc),
                 }
+            if not isinstance(raw_result, dict):
+                raw_result = {"status": "ok", "value": raw_result}
+            # Reconcile on raw PRE-TRUNCATION read dict before truncating for LLM.
+            reconciled = self.reconcile_from_read(tool_name, raw_result)
+            out_read = _truncate_tool_output(raw_result)
+            if isinstance(out_read, dict):
+                out_read = dict(out_read)
+                if reconciled:
+                    out_read["_reconciled"] = reconciled
+            return out_read
 
         try:
             key, args_hash = self.make_idempotency_key(
@@ -735,7 +784,7 @@ class ToolMiddleware:
 
         if _is_ambiguous_result(result):
             self._set_status(key, tool_name, args_hash, STATUS_UNKNOWN_OUTCOME)
-            out = dict(result)
+            out = dict(_truncate_tool_output(result))
             out["outcome"] = STATUS_UNKNOWN_OUTCOME
             out["reconcile_required"] = True
             out["idempotency_key"] = key
@@ -745,7 +794,7 @@ class ToolMiddleware:
             # Never mark INTERNAL_500, OUT_OF_STOCK, NOT_FOUND, etc. as COMMITTED.
             self._set_status(key, tool_name, args_hash, STATUS_FAILED, response=result)
             self._pending_args.pop(key, None)
-            out = dict(result)
+            out = dict(_truncate_tool_output(result))
             out["idempotency_key"] = key
             return out
 
