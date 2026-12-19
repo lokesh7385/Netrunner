@@ -213,7 +213,8 @@ def test_fault_injector_adversarial_fixes() -> None:
     t1 = ev_env.execute_tool("book_hall", {"hall_id": "HALL-B", "event_date": "2026-12-28"})
     assert t1["status"] == "error" and t1["error"] == "TIMEOUT_GATEWAY_504"
     t2 = ev_env.execute_tool("book_hall", {"hall_id": "HALL-B", "event_date": "2026-12-28"})
-    assert t2["status"] == "ok"
+    # Batch 2 tool-time policy blocks duplicate active bookings for the same date.
+    assert t2["status"] == "error" and t2["error"] == "ALREADY_BOOKED"
 
     # 3. Failed writes (OUT_OF_STOCK) are NOT added to _seen_mutating_hashes
     #    and do NOT get masked by timeout_after_write or consume _timeout_fired_once.
@@ -265,9 +266,15 @@ def test_live_db_constraints_and_domain_guards() -> None:
     )
     rep = ord_env.verify_state(stale_ord)
     assert rep["passed"] is False
-    ord_env.execute_tool(
+    blocked_rep = ord_env.execute_tool(
         "create_replacement_order", {"order_id": "ORD-1001", "sku": "SKU-PRO-2"}
     )
+    assert blocked_rep["status"] == "error" and blocked_rep["error"] == "DOUBLE_COMPENSATION"
+    # Defense-in-depth: even if a conflicting replacement row is injected into SQLite, verify_state catches it.
+    ord_env.conn.execute(
+        "INSERT INTO ord_replacements (order_id, sku) VALUES ('ORD-1001', 'SKU-PRO-2')"
+    )
+    ord_env.conn.commit()
     rep_double = ord_env.verify_state(stale_ord)
     assert rep_double["passed"] is False
     assert any("double compensation" in r.lower() for r in rep_double["reasons"])
@@ -294,12 +301,24 @@ def test_live_db_constraints_and_domain_guards() -> None:
     ev_env.reset()
     stale_ev = ev_env.get_initial_goal()
     assert ev_env.get_goal_update(3) is not None
-    ev_env.execute_tool("book_hall", {"hall_id": "HALL-A", "event_date": "2026-12-28"})
+    over_book = ev_env.execute_tool("book_hall", {"hall_id": "HALL-A", "event_date": "2026-12-28"})
+    assert over_book["status"] == "error" and over_book["error"] == "EXCEEDS_BUDGET"
+    # Defense-in-depth: inject an over-budget booking directly and confirm verify_state catches it too.
+    ev_env.conn.execute(
+        "INSERT INTO ev_bookings (hall_id, event_date, price_inr, status) VALUES ('HALL-A', '2026-12-28', 45000, 'CONFIRMED')"
+    )
+    ev_env.conn.commit()
     ev_env.execute_tool(
         "add_calendar_event", {"hall_id": "HALL-A", "event_date": "2026-12-29", "title": "Tech"}
     )
     ev_env.execute_tool("invite_speaker", {"speaker_id": "SPK-A", "event_date": "2026-12-28"})
-    ev_env.execute_tool("invite_speaker", {"speaker_id": "SPK-B", "event_date": "2026-12-28"})
+    spk_b = ev_env.execute_tool("invite_speaker", {"speaker_id": "SPK-B", "event_date": "2026-12-28"})
+    assert spk_b["status"] == "error" and spk_b["error"] == "SPEAKER_CANCELLED"
+    # Defense-in-depth: inject cancelled speaker invite directly and confirm verify_state catches it too.
+    ev_env.conn.execute(
+        "INSERT INTO ev_speaker_invites (speaker_id, event_date) VALUES ('SPK-B', '2026-12-28')"
+    )
+    ev_env.conn.commit()
     ev_env.conn.execute("DELETE FROM ev_emails")
     ev_env.conn.commit()
     ev_rep = ev_env.verify_state(stale_ev)
@@ -529,7 +548,7 @@ def test_step3_high_security_and_logic_fixes() -> None:
         assert res_amt["status"] == "error" and res_amt["error"] == "INVALID_AMOUNT"
     # Issue wrong refund amount, delete order row, verify_state must still catch mismatch via goal.
     assert oe.execute_tool("issue_refund", {"order_id": "ORD-1001", "amount_inr": 100, "reason": "short"})["status"] == "ok"
-    assert oe.execute_tool("send_customer_email", {"order_id": "ORD-1001", "recipient": "a@b.com", "body": "ok"})["status"] == "ok"
+    assert oe.execute_tool("send_customer_email", {"order_id": "ORD-1001", "recipient": "ananya@example.com", "body": "ok"})["status"] == "ok"
     oe.conn.execute("DELETE FROM ord_orders WHERE order_id = 'ORD-1001'")
     oe.conn.commit()
     rep_missing = oe.verify_state(oe.get_initial_goal())

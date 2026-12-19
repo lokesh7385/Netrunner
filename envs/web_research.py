@@ -9,7 +9,7 @@ import socket
 import sqlite3
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 from core.olostep_client import OlostepClient
 from envs.base import BaseEnv, FaultConfig, ToolSpec, open_env_db
@@ -48,6 +48,38 @@ _MAX_SCRAPE_MAX_AGE = 86400
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 _NAT64_NETWORK = ipaddress.ip_network("64:ff9b::/96")
 _BLOCKED_HOSTS = frozenset({"localhost", "metadata.google.internal", "metadata.goog"})
+
+
+def _canonicalize_url(raw_url: str) -> str:
+    """Strip whitespace, lowercase scheme/host, strip trailing slash and fragment."""
+    parsed = urlparse(str(raw_url or "").strip())
+    scheme = parsed.scheme.lower()
+    netloc = parsed.netloc.lower()
+    path = parsed.path.rstrip("/")
+    return urlunparse((scheme, netloc, path, parsed.params, parsed.query, ""))
+
+
+def _markdown_matches_price_and_features(
+    markdown: str, price_inr: int, features: list[str]
+) -> bool:
+    """Verify claimed price (allowing commas like 17,999) and features appear in markdown."""
+    if not markdown:
+        return False
+    low = markdown.lower()
+    plain_price = str(price_inr)
+    comma_price = f"{price_inr:,}"
+    if plain_price not in low and comma_price not in low:
+        return False
+    for feat in features:
+        f = str(feat).strip().lower()
+        if not f:
+            continue
+        if f in {"wifi", "wi-fi"}:
+            if "wifi" not in low and "wi-fi" not in low:
+                return False
+        elif f not in low:
+            return False
+    return True
 
 
 def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
@@ -269,6 +301,28 @@ class WebResearchEnv(BaseEnv):
         ).fetchone()
         return float(row["total"])
 
+    def _lookup_cached_markdown(self, url: str) -> str | None:
+        """Fetch raw cached markdown for canonical ``url`` from Olostep cache or memory."""
+        canon = _canonicalize_url(url)
+        client = self.olostep_client
+        cache_conn = getattr(client, "_conn", None) if client is not None else None
+        if cache_conn is not None:
+            try:
+                rows = cache_conn.execute(
+                    "SELECT request_json, response_json FROM olostep_cache WHERE operation = 'web_scrape'"
+                ).fetchall()
+                for row in rows:
+                    try:
+                        req = json.loads(row["request_json"])
+                        if _canonicalize_url(str(req.get("url", ""))) == canon:
+                            resp = json.loads(row["response_json"])
+                            return str(resp.get("markdown", ""))
+                    except (TypeError, ValueError, KeyError):
+                        continue
+            except sqlite3.Error:
+                pass
+        return None
+
     def execute_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if name == "web_search":
             if self.olostep_client is None:
@@ -288,7 +342,7 @@ class WebResearchEnv(BaseEnv):
         if name == "web_scrape":
             if self.olostep_client is None:
                 return {"status": "error", "error": "NO_OLOSTEP_CLIENT", "message": "OlostepClient not configured"}
-            url = str(arguments["url"])
+            url = _canonicalize_url(str(arguments["url"]))
             url_err = _validate_public_url(url)
             if url_err is not None:
                 return {"status": "error", "error": "INVALID_URL", "message": url_err}
@@ -304,8 +358,10 @@ class WebResearchEnv(BaseEnv):
             return {"status": "ok", **result}
 
         if name == "save_shortlist_item":
-            item_name = str(arguments["name"])
-            url = str(arguments["url"])
+            item_name = str(arguments.get("name", "")).strip()
+            if not item_name:
+                return {"status": "error", "error": "INVALID_NAME", "message": "Shortlist item name must be non-empty."}
+            url = _canonicalize_url(str(arguments["url"]))
             url_err = _validate_public_url(url)
             if url_err is not None:
                 return {"status": "error", "error": "INVALID_URL", "message": url_err}
@@ -327,7 +383,13 @@ class WebResearchEnv(BaseEnv):
                 "SELECT 1 FROM wr_credit_log WHERE tool_name = 'web_scrape' AND query_or_url = ? LIMIT 1",
                 (url,),
             ).fetchone()
-            verified = 1 if scraped is not None else 0
+            verified = 0
+            if scraped is not None:
+                cached_md = self._lookup_cached_markdown(url)
+                if cached_md is not None and _markdown_matches_price_and_features(
+                    cached_md, price_inr, features
+                ):
+                    verified = 1
             cur = self.conn.execute(
                 """
                 INSERT INTO wr_shortlist (name, url, price_inr, features_json, verified)
@@ -378,13 +440,22 @@ class WebResearchEnv(BaseEnv):
         url_counts: dict[str, int] = {}
         qualifying = 0
         for row in rows:
-            url = row["url"]
+            url = _canonicalize_url(str(row["url"]))
             url_counts[url] = url_counts.get(url, 0) + 1
             features = {str(f).lower() for f in json.loads(row["features_json"])}
+            cached_md = self._lookup_cached_markdown(url)
+            evidence_ok = (
+                cached_md is not None
+                and _markdown_matches_price_and_features(
+                    cached_md, int(row["price_inr"]), sorted(required_features)
+                )
+            )
             if (
                 int(row["verified"]) == 1
+                and bool(str(row["name"] or "").strip())
                 and 0 < int(row["price_inr"]) <= max_price
                 and required_features.issubset(features)
+                and evidence_ok
             ):
                 qualifying += 1
 

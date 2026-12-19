@@ -235,7 +235,7 @@ def test_reconcile_all_five_missing_paths() -> None:
         (
             OrderRefundEnv,
             "send_customer_email",
-            {"order_id": "ORD-1001", "recipient": "cust@example.com", "body": "Confirmed"},
+            {"order_id": "ORD-1001", "recipient": "ananya@example.com", "body": "Confirmed"},
             "check_customer_emails",
             {"order_id": "ORD-1001"},
         ),
@@ -522,7 +522,7 @@ def test_deep_audit_regressions() -> None:
 
     oe = OrderRefundEnv()
     assert oe.execute_tool("issue_refund", {"order_id": "ord-1001", "amount_inr": 4500, "reason": "dmg"})["order_id"] == "ORD-1001"
-    assert oe.execute_tool("send_customer_email", {"order_id": "ORD-1001", "recipient": "evil@x.com", "body": "hi"})["status"] == "ok"
+    assert oe.execute_tool("send_customer_email", {"order_id": "ORD-1001", "recipient": "evil@x.com", "body": "hi"})["error"] == "INVALID_RECIPIENT"
     assert oe.verify_state(oe.get_initial_goal())["passed"] is False
 
     vc = UnseenVendorCheckEnv()

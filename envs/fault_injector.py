@@ -44,44 +44,7 @@ ERROR_INTERNAL_500 = {
 }
 
 
-def _normalize_for_hash(value: Any) -> Any:
-    """Normalize strings, dicts, lists, and integral floats for canonical hashing."""
-    if isinstance(value, str):
-        cleaned = unicodedata.normalize("NFKC", value)
-        cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
-        collapsed = " ".join(cleaned.casefold().strip().split())
-        if _NUMERIC_STR_RE.match(collapsed):
-            num = float(collapsed)
-            if math.isfinite(num):
-                return int(num) if num.is_integer() else num
-        return collapsed
-    if isinstance(value, bool) or value is None:
-        return value
-    if isinstance(value, float):
-        return int(value) if value.is_integer() else round(value, 6)
-    if isinstance(value, dict):
-        return {str(k): _normalize_for_hash(v) for k, v in sorted(value.items())}
-    if isinstance(value, (list, tuple)):
-        return [_normalize_for_hash(item) for item in value]
-    return value
-
-
-def canonical_args_hash(
-    arguments: dict[str, Any],
-    idempotency_fields: list[str] | None = None,
-) -> str:
-    """Compute a stable SHA-256 hash of canonicalized tool arguments."""
-    if idempotency_fields:
-        payload: dict[str, Any] = {k: arguments.get(k) for k in idempotency_fields}
-    else:
-        payload = arguments
-    canonical = json.dumps(
-        _normalize_for_hash(payload),
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    )
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+from core.canonical import canonical_args_hash, normalize_for_hash as _normalize_for_hash
 
 
 class FaultInjector(BaseEnv):

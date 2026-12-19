@@ -29,43 +29,11 @@ AMBIGUOUS_ERROR_CODES = frozenset(
 )
 
 
-def _normalize_value(value: Any) -> Any:
-    """Apply NFKC normalization, casefolding, strip zero-width chars, and canonicalize types."""
-    if isinstance(value, str):
-        cleaned = unicodedata.normalize("NFKC", value)
-        cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
-        collapsed = " ".join(cleaned.casefold().strip().split())
-        if _NUMERIC_STR_RE.match(collapsed):
-            num = float(collapsed)
-            if math.isfinite(num):
-                return int(num) if num.is_integer() else num
-        return collapsed
-    if value is None or isinstance(value, bool):
-        return value
-    if isinstance(value, int):
-        return value
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise ValueError(f"Non-finite float not allowed in tool arguments: {value!r}")
-        return int(value) if value.is_integer() else value
-    if isinstance(value, dict):
-        return {
-            str(k): _normalize_value(v)
-            for k, v in sorted(value.items(), key=lambda pair: str(pair[0]))
-        }
-    if isinstance(value, (list, tuple)):
-        return [_normalize_value(item) for item in value]
-    return str(value)
-
-
-def canonical_json(payload: dict[str, Any]) -> str:
-    """Serialize a dict into deterministic canonical JSON."""
-    return json.dumps(
-        _normalize_value(payload),
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    )
+from core.canonical import (
+    canonical_args_hash as _canonical_args_hash,
+    canonical_json,
+    normalize_for_hash as _normalize_value,
+)
 
 
 def _is_ambiguous_result(result: dict[str, Any]) -> bool:
@@ -403,17 +371,7 @@ class ToolMiddleware:
         Uses ``idempotency_fields`` when provided and non-empty; otherwise hashes
         the full canonical argument mapping.
         """
-        if idempotency_fields:
-            selected = {
-                field: arguments[field]
-                for field in idempotency_fields
-                if field in arguments
-            }
-            payload = selected if selected else arguments
-        else:
-            payload = arguments
-
-        args_hash = hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+        args_hash = _canonical_args_hash(arguments, idempotency_fields=idempotency_fields)
         key = f"{self.run_id}:{scope}:{tool_name}:{args_hash}"
         return key, args_hash
 

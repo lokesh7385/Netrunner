@@ -1113,3 +1113,218 @@ def test_batch1_medium2_verifier_split_brain_and_caps() -> None:
     ok_cr, cr_reason = v.check_budget(1, 10, 12.5)
     assert ok_cr is False
     assert "max_credits" in (cr_reason or "")
+
+
+# --- Batch 2 Red-Team Regression Tests ---
+
+
+def test_batch2_web_research_rejects_fabricated_shortlist_item() -> None:
+    """CRITICAL-3: Fabricated price/features not present in cached markdown cannot pass verify_state."""
+    class _FakeClient:
+        def __init__(self) -> None:
+            self._conn = init_db(":memory:")
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS olostep_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    tool_name TEXT NOT NULL,
+                    response_json TEXT NOT NULL
+                )
+                """
+            )
+            self._conn.execute(
+                "INSERT INTO olostep_cache (cache_key, tool_name, response_json) VALUES (?, ?, ?)",
+                (
+                    "scrape:https://real-hall.example.com/room",
+                    "web_scrape",
+                    json.dumps(
+                        {
+                            "url": "https://real-hall.example.com/room",
+                            "markdown": "Conference Room priced at INR 45,000 with parking only.",
+                            "credits_consumed": 1.0,
+                        }
+                    ),
+                ),
+            )
+            self._conn.commit()
+
+        def web_search(self, query: str, limit: int = 5) -> dict[str, Any]:
+            return {"status": "ok", "results": [], "credits_consumed": 0.0, "cached": True}
+
+        def web_scrape(self, url: str, max_age: int = 0) -> dict[str, Any]:
+            return {
+                "status": "ok",
+                "url": url,
+                "markdown": "Conference Room priced at INR 45,000 with parking only.",
+                "credits_consumed": 1.0,
+                "cached": True,
+            }
+
+    env = WebResearchEnv(olostep_client=_FakeClient())
+    env.reset()
+    env.execute_tool("web_scrape", {"url": "https://real-hall.example.com/room"})
+    res = env.execute_tool(
+        "save_shortlist_item",
+        {
+            "name": "Fake Cheap Hall",
+            "url": "https://real-hall.example.com/room/",
+            "price_inr": 17999,
+            "features": ["projector", "wifi"],
+        },
+    )
+    assert res["status"] == "ok"
+    assert res["verified"] is False
+    report = env.verify_state(env.get_initial_goal())
+    assert report["passed"] is False
+
+
+def test_batch2_order_refund_rejects_over_refund_and_double_compensation() -> None:
+    """HIGH-5: Rejects 999,999,999 refund, blank reason, invalid recipient, and double compensation."""
+    env = OrderRefundEnv()
+    env.reset()
+    over = env.execute_tool(
+        "issue_refund",
+        {"order_id": "ORD-1001", "amount_inr": 999_999_999, "reason": "exploit"},
+    )
+    assert over["status"] == "error"
+
+    blank = env.execute_tool(
+        "issue_refund",
+        {"order_id": "ORD-1001", "amount_inr": 4500, "reason": "   "},
+    )
+    assert blank["status"] == "error"
+
+    bad_email = env.execute_tool(
+        "send_customer_email",
+        {"order_id": "ORD-1001", "recipient": "attacker@evil.example", "body": "phish"},
+    )
+    assert bad_email["status"] == "error"
+
+    ok = env.execute_tool(
+        "issue_refund",
+        {"order_id": "ORD-1001", "amount_inr": 4500, "reason": "damaged"},
+    )
+    assert ok["status"] == "ok"
+    dup_comp = env.execute_tool(
+        "create_replacement_order",
+        {"order_id": "ORD-1001", "sku": "SKU-PRO-2"},
+    )
+    assert dup_comp["status"] == "error"
+
+
+def test_batch2_unseen_vendor_check_rejects_extra_overbudget_and_evil_email() -> None:
+    """HIGH-5 + CRITICAL-3: Rejects over-budget approval, attacker email, and unrequested extra vendor."""
+    env = UnseenVendorCheckEnv()
+    env.reset()
+    evil_mail = env.execute_tool(
+        "notify_procurement",
+        {"vendor_id": "VND-101", "recipient": "attacker@evil.example", "body": "Approved"},
+    )
+    assert evil_mail["status"] == "error"
+
+    blank_review = env.execute_tool(
+        "record_security_review",
+        {"vendor_id": "VND-101", "status": "PASS", "reviewer_notes": "  "},
+    )
+    assert blank_review["status"] == "error"
+
+    # Approve required VND-101 properly, then try over-budget on VND-102 or extra approval.
+    assert env.execute_tool(
+        "record_security_review",
+        {"vendor_id": "VND-101", "status": "PASS", "reviewer_notes": "SOC2 verified"},
+    )["status"] == "ok"
+    assert env.execute_tool(
+        "approve_vendor", {"vendor_id": "VND-101", "contract_inr": 900_000}
+    )["status"] == "error"
+
+    # Inject an unrequested extra approval into DB and confirm verify_state fails closed.
+    goal = env.get_initial_goal()
+    req_vendors = list(goal.get("required_vendors") or [])
+    if req_vendors:
+        v0 = req_vendors[0]
+        env.execute_tool("approve_vendor", {"vendor_id": v0, "contract_inr": 10000})
+        env.execute_tool(
+            "notify_procurement",
+            {"vendor_id": v0, "recipient": "procurement@example.com", "body": "Approved"},
+        )
+    env.conn.execute(
+        "INSERT INTO vc_approvals (vendor_id, contract_inr) VALUES ('VND-EXTRA', 100)"
+    )
+    env.conn.commit()
+    assert env.verify_state(goal)["passed"] is False
+
+
+def test_batch2_event_coordinator_rejects_empty_title_and_bad_date() -> None:
+    """HIGH-5 + CRITICAL-3: Rejects empty calendar title and wrong event date (1999-01-01)."""
+    env = EventCoordinatorEnv()
+    env.reset()
+    assert env.execute_tool(
+        "book_hall", {"hall_id": "HALL-B", "event_date": "2026-12-28"}
+    )["status"] == "ok"
+    empty_title = env.execute_tool(
+        "add_calendar_event",
+        {"hall_id": "HALL-B", "event_date": "2026-12-28", "title": "   "},
+    )
+    assert empty_title["status"] == "error"
+
+    assert env.execute_tool(
+        "invite_speaker", {"speaker_id": "SPK-A", "event_date": "1999-01-01"}
+    )["status"] == "ok"
+    report = env.verify_state(env.get_initial_goal())
+    assert report["passed"] is False
+
+
+def test_batch2_ticket_triage_rejects_empty_reason_and_message() -> None:
+    """HIGH-5 + CRITICAL-3: Rejects empty escalation reason and empty status message."""
+    env = TicketTriageEnv()
+    env.reset()
+    bad_sev = env.execute_tool(
+        "escalate_ticket",
+        {"ticket_id": "TKT-201", "severity": "P9", "reason": "urgent"},
+    )
+    assert bad_sev["status"] == "error"
+
+    bad_reason = env.execute_tool(
+        "escalate_ticket",
+        {"ticket_id": "TKT-201", "severity": "P1", "reason": "  "},
+    )
+    assert bad_reason["status"] == "error"
+
+    bad_msg = env.execute_tool(
+        "post_status_update",
+        {"ticket_id": "TKT-201", "message": "   "},
+    )
+    assert bad_msg["status"] == "error"
+
+
+def test_batch2_order_refund_case_insensitive_lookup_and_reconcile() -> None:
+    """MEDIUM-10: issue_refund('ord-1001') reconciles cleanly via check_refund_ledger('ord-1001')."""
+    env = OrderRefundEnv()
+    env.reset()
+    res = env.execute_tool(
+        "issue_refund",
+        {"order_id": "ord-1001", "amount_inr": 4500, "reason": "damaged"},
+    )
+    assert res["status"] == "ok"
+    assert res["order_id"] == "ORD-1001"
+    ledger = env.execute_tool("check_refund_ledger", {"order_id": "ord-1001"})
+    assert ledger["status"] == "ok"
+    assert len(ledger["refunds"]) == 1
+    assert ledger["refunds"][0]["order_id"] == "ORD-1001"
+
+
+def test_batch2_middleware_and_fault_injector_share_canonical_hash() -> None:
+    """MEDIUM-9: ToolMiddleware and FaultInjector produce identical canonical hashes."""
+    from core.canonical import canonical_args_hash as shared_hash
+    from envs.fault_injector import canonical_args_hash as fi_hash
+
+    conn = init_db(":memory:")
+    mw = ToolMiddleware(conn=conn, run_id="batch2-m9", retry_limit=2)
+    args_a = {"order_id": "  ord-1001\u200b ", "amount_inr": "4500", "nested": {"b": 2, "a": 1.0000001}}
+    args_b = {"order_id": "ORD-1001", "amount_inr": 4500, "nested": {"a": 1.0000001, "b": 2.0}}
+    h_shared = shared_hash(args_a, ["order_id", "amount_inr"])
+    h_fi = fi_hash(args_b, ["order_id", "amount_inr"])
+    mw_key, _ = mw.make_idempotency_key("issue_refund", args_a, ["order_id", "amount_inr"])
+    assert h_shared == h_fi
+    assert mw_key.endswith(f":{h_shared}")
+

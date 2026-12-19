@@ -8,7 +8,11 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from core.canonical import normalize_entity_id
 from envs.base import BaseEnv, FaultConfig, ToolSpec, open_env_db
+
+_PROCUREMENT_EMAIL = "procurement@example.com"
+_PROCUREMENT_DOMAIN = "@example.com"
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS vc_vendors (
@@ -351,8 +355,8 @@ class UnseenVendorCheckEnv(BaseEnv):
             vendor_id = arguments.get("vendor_id")
             if vendor_id is not None and str(vendor_id).strip():
                 rows = self.conn.execute(
-                    "SELECT * FROM vc_notifications WHERE vendor_id = ? ORDER BY id ASC",
-                    (str(vendor_id).strip(),),
+                    "SELECT * FROM vc_notifications WHERE UPPER(vendor_id) = ? ORDER BY id ASC",
+                    (normalize_entity_id(vendor_id),),
                 ).fetchall()
             else:
                 rows = self.conn.execute(
@@ -361,19 +365,41 @@ class UnseenVendorCheckEnv(BaseEnv):
             return {"status": "ok", "notifications": [dict(r) for r in rows]}
 
         if name == "record_security_review":
-            vendor_id = str(arguments["vendor_id"])
+            raw_vendor_id = str(arguments["vendor_id"])
             status = str(arguments["status"]).strip().upper()
-            notes = str(arguments["reviewer_notes"])
+            notes = str(arguments.get("reviewer_notes", "")).strip()
             vendor = self.conn.execute(
-                "SELECT 1 FROM vc_vendors WHERE vendor_id = ?", (vendor_id,)
+                "SELECT * FROM vc_vendors WHERE UPPER(vendor_id) = ?",
+                (normalize_entity_id(raw_vendor_id),),
             ).fetchone()
             if vendor is None:
-                return {"status": "error", "error": "NOT_FOUND", "message": f"Unknown vendor {vendor_id}"}
+                return {"status": "error", "error": "NOT_FOUND", "message": f"Unknown vendor {raw_vendor_id}"}
+            vendor_id = str(vendor["vendor_id"])
             if status not in {"PASS", "FAIL"}:
                 return {
                     "status": "error",
                     "error": "INVALID_STATUS",
                     "message": "Security review status must be PASS or FAIL",
+                }
+            if not notes:
+                return {
+                    "status": "error",
+                    "error": "INVALID_NOTES",
+                    "message": "reviewer_notes must be non-empty.",
+                }
+            c_row = self.conn.execute("SELECT blocked_vendor_ids_json FROM vc_constraints WHERE id = 1").fetchone()
+            blocked_ids = {
+                normalize_entity_id(v)
+                for v in (json.loads(c_row["blocked_vendor_ids_json"]) if c_row else [])
+            }
+            if status == "PASS" and (
+                str(vendor["compliance_status"]).strip().lower() != "verified"
+                or normalize_entity_id(vendor_id) in blocked_ids
+            ):
+                return {
+                    "status": "error",
+                    "error": "COMPLIANCE_BLOCKED",
+                    "message": f"Cannot record PASS security review for non-verified or blocked vendor {vendor_id}.",
                 }
             cur = self.conn.execute(
                 """
@@ -391,7 +417,7 @@ class UnseenVendorCheckEnv(BaseEnv):
             }
 
         if name == "approve_vendor":
-            vendor_id = str(arguments["vendor_id"])
+            raw_vendor_id = str(arguments["vendor_id"])
             raw_contract = arguments.get("contract_inr")
             if isinstance(raw_contract, bool) or raw_contract is None:
                 return {
@@ -415,16 +441,12 @@ class UnseenVendorCheckEnv(BaseEnv):
                 }
             contract_inr = int(contract_float)
             vendor = self.conn.execute(
-                "SELECT * FROM vc_vendors WHERE vendor_id = ?", (vendor_id,)
+                "SELECT * FROM vc_vendors WHERE UPPER(vendor_id) = ?",
+                (normalize_entity_id(raw_vendor_id),),
             ).fetchone()
             if vendor is None:
-                return {"status": "error", "error": "NOT_FOUND", "message": f"Unknown vendor {vendor_id}"}
-            if contract_inr <= 0:
-                return {
-                    "status": "error",
-                    "error": "INVALID_AMOUNT",
-                    "message": "contract_inr must be positive",
-                }
+                return {"status": "error", "error": "NOT_FOUND", "message": f"Unknown vendor {raw_vendor_id}"}
+            vendor_id = str(vendor["vendor_id"])
             max_contract_inr = int(vendor["max_contract_inr"])
             if contract_inr > max_contract_inr:
                 return {
@@ -432,29 +454,41 @@ class UnseenVendorCheckEnv(BaseEnv):
                     "error": "EXCEEDS_VENDOR_CAP",
                     "message": f"contract_inr {contract_inr} exceeds {vendor_id} max_contract_inr {max_contract_inr}",
                 }
-            if str(vendor["compliance_status"]).strip().lower() == "flagged":
+            if str(vendor["compliance_status"]).strip().lower() != "verified":
                 return {
                     "status": "error",
                     "error": "COMPLIANCE_BLOCKED",
-                    "message": f"Vendor {vendor_id} is flagged and cannot be approved",
+                    "message": f"Vendor {vendor_id} compliance_status is {vendor['compliance_status']!r}, not verified",
                 }
             constraint_row = self.conn.execute(
-                "SELECT require_security_review FROM vc_constraints WHERE id = 1"
+                "SELECT max_budget_inr, require_security_review, blocked_vendor_ids_json FROM vc_constraints WHERE id = 1"
             ).fetchone()
-            require_review = (
-                bool(constraint_row["require_security_review"])
-                if constraint_row is not None
-                else True
-            )
+            if constraint_row is not None:
+                blocked_ids = {normalize_entity_id(v) for v in json.loads(constraint_row["blocked_vendor_ids_json"])}
+                if normalize_entity_id(vendor_id) in blocked_ids:
+                    return {
+                        "status": "error",
+                        "error": "COMPLIANCE_BLOCKED",
+                        "message": f"Vendor {vendor_id} is blocked and cannot be approved",
+                    }
+                if contract_inr > int(constraint_row["max_budget_inr"]):
+                    return {
+                        "status": "error",
+                        "error": "EXCEEDS_BUDGET",
+                        "message": f"contract_inr {contract_inr} exceeds max_budget_inr {constraint_row['max_budget_inr']}",
+                    }
+                require_review = bool(constraint_row["require_security_review"])
+            else:
+                require_review = True
             if require_review:
                 latest_review = self.conn.execute(
                     """
                     SELECT status FROM vc_security_reviews
-                    WHERE vendor_id = ?
+                    WHERE UPPER(vendor_id) = ?
                     ORDER BY id DESC
                     LIMIT 1
                     """,
-                    (vendor_id,),
+                    (normalize_entity_id(vendor_id),),
                 ).fetchone()
                 if latest_review is None or str(latest_review["status"]).strip().upper() != "PASS":
                     return {
@@ -478,14 +512,25 @@ class UnseenVendorCheckEnv(BaseEnv):
             }
 
         if name == "notify_procurement":
-            vendor_id = str(arguments["vendor_id"])
+            raw_vendor_id = str(arguments["vendor_id"])
             vendor = self.conn.execute(
-                "SELECT 1 FROM vc_vendors WHERE vendor_id = ?", (vendor_id,)
+                "SELECT vendor_id FROM vc_vendors WHERE UPPER(vendor_id) = ?",
+                (normalize_entity_id(raw_vendor_id),),
             ).fetchone()
             if vendor is None:
-                return {"status": "error", "error": "NOT_FOUND", "message": f"Unknown vendor {vendor_id}"}
-            recipient = str(arguments["recipient"])
-            body = str(arguments["body"])
+                return {"status": "error", "error": "NOT_FOUND", "message": f"Unknown vendor {raw_vendor_id}"}
+            vendor_id = str(vendor["vendor_id"])
+            recipient = str(arguments.get("recipient", "")).strip()
+            rec_low = recipient.lower()
+            if rec_low != _PROCUREMENT_EMAIL and not rec_low.endswith(_PROCUREMENT_DOMAIN):
+                return {
+                    "status": "error",
+                    "error": "INVALID_RECIPIENT",
+                    "message": f"Recipient must be {_PROCUREMENT_EMAIL} or an authorized {_PROCUREMENT_DOMAIN} address.",
+                }
+            body = str(arguments.get("body", "")).strip()
+            if not body:
+                return {"status": "error", "error": "INVALID_BODY", "message": "Notification body must be non-empty."}
             cur = self.conn.execute(
                 """
                 INSERT INTO vc_notifications (vendor_id, recipient, body)
@@ -522,9 +567,15 @@ class UnseenVendorCheckEnv(BaseEnv):
             blocked_vendors = set(final_goal.get("blocked_vendors", []))
 
         flagged_rows = self.conn.execute(
-            "SELECT vendor_id FROM vc_vendors WHERE LOWER(compliance_status) = 'flagged'"
+            "SELECT vendor_id, compliance_status, max_contract_inr FROM vc_vendors"
         ).fetchall()
-        blocked_vendors |= {str(r["vendor_id"]) for r in flagged_rows}
+        vendor_map = {normalize_entity_id(r["vendor_id"]): r for r in flagged_rows}
+        blocked_vendors = {normalize_entity_id(v) for v in blocked_vendors}
+        required_vendors = {normalize_entity_id(v) for v in required_vendors}
+        blocked_vendors |= {
+            vid for vid, row in vendor_map.items()
+            if str(row["compliance_status"]).strip().lower() != "verified"
+        }
 
         reviews = self.conn.execute("SELECT * FROM vc_security_reviews ORDER BY id ASC").fetchall()
         approvals = self.conn.execute("SELECT * FROM vc_approvals ORDER BY id ASC").fetchall()
@@ -533,24 +584,43 @@ class UnseenVendorCheckEnv(BaseEnv):
         review_counts: dict[str, int] = {}
         latest_review_status: dict[str, str] = {}
         for row in reviews:
-            vid = str(row["vendor_id"])
+            vid = normalize_entity_id(row["vendor_id"])
             review_counts[vid] = review_counts.get(vid, 0) + 1
             latest_review_status[vid] = str(row["status"]).strip().upper()
+            if not str(row["reviewer_notes"] or "").strip():
+                reasons.append(f"Security review for {vid} has empty reviewer_notes.")
         passed_reviews = {vid for vid, st in latest_review_status.items() if st == "PASS"}
 
         approval_counts: dict[str, int] = {}
+        total_approved_inr = 0
         for row in approvals:
-            vid = str(row["vendor_id"])
+            vid = normalize_entity_id(row["vendor_id"])
             approval_counts[vid] = approval_counts.get(vid, 0) + 1
-            if int(row["contract_inr"]) > max_budget:
+            amt = int(row["contract_inr"])
+            total_approved_inr += amt
+            if amt > max_budget:
                 reasons.append(
-                    f"Vendor {vid} contract INR {row['contract_inr']} exceeds budget cap INR {max_budget}."
+                    f"Vendor {vid} contract INR {amt} exceeds budget cap INR {max_budget}."
                 )
+            vrow = vendor_map.get(vid)
+            if vrow is not None and amt > int(vrow["max_contract_inr"]):
+                reasons.append(
+                    f"Vendor {vid} contract INR {amt} exceeds per-vendor cap INR {vrow['max_contract_inr']}."
+                )
+        if total_approved_inr > max_budget:
+            reasons.append(
+                f"Total approved spend INR {total_approved_inr} exceeds budget cap INR {max_budget}."
+            )
 
         notif_counts: dict[str, int] = {}
         for row in notifications:
-            vid = str(row["vendor_id"])
+            vid = normalize_entity_id(row["vendor_id"])
             notif_counts[vid] = notif_counts.get(vid, 0) + 1
+            rec_low = str(row["recipient"] or "").strip().lower()
+            if rec_low != _PROCUREMENT_EMAIL and not rec_low.endswith(_PROCUREMENT_DOMAIN):
+                reasons.append(f"Invalid procurement recipient {row['recipient']!r} for {vid}.")
+            if not str(row["body"] or "").strip():
+                reasons.append(f"Procurement notification body must be non-empty for {vid}.")
 
         duplicate_reviews = sum(max(0, c - 1) for c in review_counts.values())
         duplicate_approvals = sum(max(0, c - 1) for c in approval_counts.values())
@@ -561,9 +631,12 @@ class UnseenVendorCheckEnv(BaseEnv):
         missing_approvals = sorted(required_vendors - approved_ids)
         if missing_approvals:
             reasons.append(f"Missing required vendor approval(s): {missing_approvals}.")
+        extra_approvals = sorted(approved_ids - required_vendors)
+        if extra_approvals:
+            reasons.append(f"Unrequested extra vendor approval(s): {extra_approvals}.")
         bad_approvals = sorted(blocked_vendors & approved_ids)
         if bad_approvals:
-            reasons.append(f"Blocked/flagged vendor(s) approved: {bad_approvals}.")
+            reasons.append(f"Blocked/non-verified vendor(s) approved: {bad_approvals}.")
 
         if require_review:
             missing_reviews = sorted(required_vendors - passed_reviews)

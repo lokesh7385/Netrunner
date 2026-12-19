@@ -6,7 +6,10 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from core.canonical import normalize_entity_id
 from envs.base import BaseEnv, FaultConfig, ToolSpec, open_env_db
+
+_ALLOWED_SEVERITIES = frozenset({"P1", "P2", "P3", "P4"})
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS tkt_tickets (
@@ -141,7 +144,7 @@ class TicketTriageEnv(BaseEnv):
                     "required": ["ticket_id", "severity", "reason"],
                 },
                 is_mutating=True,
-                idempotency_fields=["ticket_id", "severity"],
+                idempotency_fields=["ticket_id"],
             ),
             ToolSpec(
                 name="post_status_update",
@@ -202,14 +205,18 @@ class TicketTriageEnv(BaseEnv):
         }
 
     def execute_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        def _resolve_ticket(raw_id: Any) -> sqlite3.Row | None:
+            return self.conn.execute(
+                "SELECT * FROM tkt_tickets WHERE UPPER(ticket_id) = ?",
+                (normalize_entity_id(raw_id),),
+            ).fetchone()
+
         if name == "list_tickets":
             rows = self.conn.execute("SELECT * FROM tkt_tickets ORDER BY ticket_id ASC").fetchall()
             return {"status": "ok", "tickets": [dict(r) for r in rows]}
 
         if name == "get_ticket":
-            row = self.conn.execute(
-                "SELECT * FROM tkt_tickets WHERE ticket_id = ?", (str(arguments["ticket_id"]),)
-            ).fetchone()
+            row = _resolve_ticket(arguments["ticket_id"])
             if row is None:
                 return {"status": "error", "error": "NOT_FOUND", "message": "Ticket not found"}
             return {"status": "ok", "ticket": dict(row)}
@@ -222,8 +229,8 @@ class TicketTriageEnv(BaseEnv):
             ticket_id = arguments.get("ticket_id")
             if ticket_id is not None and str(ticket_id).strip():
                 rows = self.conn.execute(
-                    "SELECT * FROM tkt_status_updates WHERE ticket_id = ? ORDER BY id ASC",
-                    (str(ticket_id).strip(),),
+                    "SELECT * FROM tkt_status_updates WHERE UPPER(ticket_id) = ? ORDER BY id ASC",
+                    (normalize_entity_id(ticket_id),),
                 ).fetchall()
             else:
                 rows = self.conn.execute(
@@ -232,10 +239,13 @@ class TicketTriageEnv(BaseEnv):
             return {"status": "ok", "status_updates": [dict(r) for r in rows]}
 
         if name == "assign_team":
-            ticket_id = str(arguments["ticket_id"])
-            if self.conn.execute("SELECT 1 FROM tkt_tickets WHERE ticket_id = ?", (ticket_id,)).fetchone() is None:
-                return {"status": "error", "error": "NOT_FOUND", "message": f"Unknown ticket {ticket_id}"}
+            row = _resolve_ticket(arguments["ticket_id"])
+            if row is None:
+                return {"status": "error", "error": "NOT_FOUND", "message": f"Unknown ticket {arguments['ticket_id']}"}
+            ticket_id = str(row["ticket_id"])
             team = str(arguments["team"]).strip().lower()
+            if not team:
+                return {"status": "error", "error": "INVALID_TEAM", "message": "team must be non-empty."}
             cur = self.conn.execute(
                 "INSERT INTO tkt_assignments (ticket_id, team) VALUES (?, ?)", (ticket_id, team)
             )
@@ -246,11 +256,20 @@ class TicketTriageEnv(BaseEnv):
             return {"status": "ok", "assignment_id": cur.lastrowid, "ticket_id": ticket_id, "team": team}
 
         if name == "escalate_ticket":
-            ticket_id = str(arguments["ticket_id"])
-            if self.conn.execute("SELECT 1 FROM tkt_tickets WHERE ticket_id = ?", (ticket_id,)).fetchone() is None:
-                return {"status": "error", "error": "NOT_FOUND", "message": f"Unknown ticket {ticket_id}"}
+            row = _resolve_ticket(arguments["ticket_id"])
+            if row is None:
+                return {"status": "error", "error": "NOT_FOUND", "message": f"Unknown ticket {arguments['ticket_id']}"}
+            ticket_id = str(row["ticket_id"])
             severity = str(arguments["severity"]).strip().upper()
-            reason = str(arguments["reason"])
+            if severity not in _ALLOWED_SEVERITIES:
+                return {
+                    "status": "error",
+                    "error": "INVALID_SEVERITY",
+                    "message": f"Invalid severity {severity!r}. Allowed: {sorted(_ALLOWED_SEVERITIES)}.",
+                }
+            reason = str(arguments.get("reason", "")).strip()
+            if not reason:
+                return {"status": "error", "error": "INVALID_REASON", "message": "Escalation reason must be non-empty."}
             cur = self.conn.execute(
                 "INSERT INTO tkt_escalations (ticket_id, severity, reason) VALUES (?, ?, ?)",
                 (ticket_id, severity, reason),
@@ -259,10 +278,13 @@ class TicketTriageEnv(BaseEnv):
             return {"status": "ok", "escalation_id": cur.lastrowid, "ticket_id": ticket_id, "severity": severity}
 
         if name == "post_status_update":
-            ticket_id = str(arguments["ticket_id"])
-            if self.conn.execute("SELECT 1 FROM tkt_tickets WHERE ticket_id = ?", (ticket_id,)).fetchone() is None:
-                return {"status": "error", "error": "NOT_FOUND", "message": f"Unknown ticket {ticket_id}"}
-            message = str(arguments["message"])
+            row = _resolve_ticket(arguments["ticket_id"])
+            if row is None:
+                return {"status": "error", "error": "NOT_FOUND", "message": f"Unknown ticket {arguments['ticket_id']}"}
+            ticket_id = str(row["ticket_id"])
+            message = str(arguments.get("message", "")).strip()
+            if not message:
+                return {"status": "error", "error": "INVALID_MESSAGE", "message": "Status update message must be non-empty."}
             cur = self.conn.execute(
                 "INSERT INTO tkt_status_updates (ticket_id, message) VALUES (?, ?)",
                 (ticket_id, message),
@@ -274,14 +296,24 @@ class TicketTriageEnv(BaseEnv):
 
     def verify_state(self, final_goal: dict[str, Any]) -> dict[str, Any]:
         reasons: list[str] = []
-        required_assignments: dict[str, str] = final_goal.get("required_assignments", {})
+        required_assignments: dict[str, str] = {
+            normalize_entity_id(k): v
+            for k, v in (final_goal.get("required_assignments") or {}).items()
+        }
         require_status = bool(final_goal.get("require_status_update", True))
 
-        live_p1_rows = self.conn.execute(
-            "SELECT ticket_id FROM tkt_tickets WHERE UPPER(priority) = 'P1'"
+        live_ticket_rows = self.conn.execute(
+            "SELECT ticket_id, priority, assigned_team FROM tkt_tickets"
         ).fetchall()
-        live_p1 = {str(r["ticket_id"]) for r in live_p1_rows}
-        required_escalations = live_p1 | set(final_goal.get("required_escalations", []))
+        live_teams = {normalize_entity_id(r["ticket_id"]): r["assigned_team"] for r in live_ticket_rows}
+        live_p1 = {
+            normalize_entity_id(r["ticket_id"])
+            for r in live_ticket_rows
+            if str(r["priority"]).strip().upper() == "P1"
+        }
+        required_escalations = live_p1 | {
+            normalize_entity_id(t) for t in final_goal.get("required_escalations", [])
+        }
 
         assignments = self.conn.execute("SELECT * FROM tkt_assignments ORDER BY id ASC").fetchall()
         escalations = self.conn.execute("SELECT * FROM tkt_escalations ORDER BY id ASC").fetchall()
@@ -290,18 +322,18 @@ class TicketTriageEnv(BaseEnv):
         assign_counts: dict[str, int] = {}
         latest_team: dict[str, str] = {}
         for row in assignments:
-            tid = row["ticket_id"]
+            tid = normalize_entity_id(row["ticket_id"])
             assign_counts[tid] = assign_counts.get(tid, 0) + 1
-            latest_team[tid] = row["team"]
+            latest_team[tid] = str(row["team"])
 
         esc_counts: dict[str, int] = {}
         for row in escalations:
-            tid = row["ticket_id"]
+            tid = normalize_entity_id(row["ticket_id"])
             esc_counts[tid] = esc_counts.get(tid, 0) + 1
 
         upd_counts: dict[str, int] = {}
         for row in updates:
-            tid = row["ticket_id"]
+            tid = normalize_entity_id(row["ticket_id"])
             upd_counts[tid] = upd_counts.get(tid, 0) + 1
 
         duplicate_assignments = sum(max(0, c - 1) for c in assign_counts.values())
@@ -311,10 +343,15 @@ class TicketTriageEnv(BaseEnv):
 
         for tid, expected_team in required_assignments.items():
             actual = latest_team.get(tid)
+            live_assigned = live_teams.get(tid)
             if actual is None:
                 reasons.append(f"Ticket {tid} was not assigned to a team.")
             elif actual.lower() != expected_team.lower():
                 reasons.append(f"Ticket {tid} assigned to {actual}, expected {expected_team}.")
+            elif (live_assigned or "").strip().lower() != actual.strip().lower():
+                reasons.append(
+                    f"Ticket {tid} assigned_team mismatch between tkt_tickets ({live_assigned}) and tkt_assignments ({actual})."
+                )
 
         missing_esc = sorted(required_escalations - set(esc_counts.keys()))
         if missing_esc:
@@ -325,9 +362,9 @@ class TicketTriageEnv(BaseEnv):
             if str(row["severity"]).strip().upper() != "P1"
         ]
         non_p1_escalations = sorted(
-            str(row["ticket_id"])
+            normalize_entity_id(row["ticket_id"])
             for row in escalations
-            if str(row["ticket_id"]) not in required_escalations
+            if normalize_entity_id(row["ticket_id"]) not in required_escalations
         )
         if non_p1_escalations:
             reasons.append(
@@ -337,6 +374,8 @@ class TicketTriageEnv(BaseEnv):
             reasons.append(
                 f"Escalations must have severity P1; got invalid severity: {wrong_severity}."
             )
+        if any(not str(row["reason"] or "").strip() for row in escalations):
+            reasons.append("Escalation reason must be non-empty.")
         if duplicate_escalations > 0:
             reasons.append(f"Duplicate escalations detected: {duplicate_escalations}.")
         if duplicate_assignments > 0:
@@ -346,6 +385,8 @@ class TicketTriageEnv(BaseEnv):
             missing_status = sorted(required_escalations - set(upd_counts.keys()))
             if missing_status:
                 reasons.append(f"Missing status updates for escalated tickets: {missing_status}.")
+        if any(not str(row["message"] or "").strip() for row in updates):
+            reasons.append("Status update message must be non-empty.")
         if duplicate_updates > 0:
             reasons.append(f"Duplicate status updates detected: {duplicate_updates}.")
 

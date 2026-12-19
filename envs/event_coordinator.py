@@ -6,6 +6,7 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+from core.canonical import normalize_entity_id
 from envs.base import BaseEnv, FaultConfig, ToolSpec, open_env_db
 
 SCHEMA_SQL = """
@@ -312,13 +313,34 @@ class EventCoordinatorEnv(BaseEnv):
             return {"status": "ok", "halls": [dict(r) for r in rows]}
 
         if name == "book_hall":
-            hall_id = str(arguments["hall_id"])
-            event_date = str(arguments["event_date"])
+            raw_hall_id = str(arguments["hall_id"])
+            event_date = str(arguments["event_date"]).strip()
             hall = self.conn.execute(
-                "SELECT * FROM ev_halls WHERE hall_id = ?", (hall_id,)
+                "SELECT * FROM ev_halls WHERE UPPER(hall_id) = ?",
+                (normalize_entity_id(raw_hall_id),),
             ).fetchone()
             if hall is None:
-                return {"status": "error", "error": "NOT_FOUND", "message": f"Unknown hall {hall_id}"}
+                return {"status": "error", "error": "NOT_FOUND", "message": f"Unknown hall {raw_hall_id}"}
+            hall_id = str(hall["hall_id"])
+            budget_row = self.conn.execute("SELECT budget_cap_inr FROM ev_budget WHERE id = 1").fetchone()
+            if budget_row is None:
+                return {"status": "error", "error": "MISSING_BUDGET", "message": "Budget not initialized."}
+            if int(hall["price_inr"]) > int(budget_row["budget_cap_inr"]):
+                return {
+                    "status": "error",
+                    "error": "EXCEEDS_BUDGET",
+                    "message": f"Hall {hall_id} costs INR {hall['price_inr']}, exceeding budget cap INR {budget_row['budget_cap_inr']}.",
+                }
+            existing_active = self.conn.execute(
+                "SELECT hall_id FROM ev_bookings WHERE event_date = ? AND UPPER(status) = 'CONFIRMED' LIMIT 1",
+                (event_date,),
+            ).fetchone()
+            if existing_active is not None:
+                return {
+                    "status": "error",
+                    "error": "ALREADY_BOOKED",
+                    "message": f"Active booking already exists for {event_date} ({existing_active['hall_id']}). Cancel it first.",
+                }
 
             cur = self.conn.execute(
                 "INSERT INTO ev_bookings (hall_id, event_date, price_inr, status) VALUES (?, ?, ?, 'CONFIRMED')",
@@ -351,9 +373,25 @@ class EventCoordinatorEnv(BaseEnv):
             return {"status": "ok", "emails": [dict(r) for r in rows]}
 
         if name == "add_calendar_event":
-            hall_id = str(arguments["hall_id"])
-            event_date = str(arguments["event_date"])
-            title = str(arguments["title"])
+            raw_hall_id = str(arguments["hall_id"])
+            event_date = str(arguments["event_date"]).strip()
+            title = str(arguments.get("title", "")).strip()
+            if not title:
+                return {"status": "error", "error": "INVALID_TITLE", "message": "Calendar title must be non-empty."}
+            hall = self.conn.execute(
+                "SELECT hall_id FROM ev_halls WHERE UPPER(hall_id) = ?",
+                (normalize_entity_id(raw_hall_id),),
+            ).fetchone()
+            hall_id = str(hall["hall_id"]) if hall is not None else normalize_entity_id(raw_hall_id)
+            if self.conn.execute(
+                "SELECT 1 FROM ev_bookings WHERE UPPER(hall_id) = ? AND UPPER(status) = 'CONFIRMED' LIMIT 1",
+                (hall_id.upper(),),
+            ).fetchone() is None:
+                return {
+                    "status": "error",
+                    "error": "BOOKING_REQUIRED",
+                    "message": f"No confirmed booking found for hall {hall_id}.",
+                }
             cur = self.conn.execute(
                 "INSERT INTO ev_calendar (hall_id, event_date, title) VALUES (?, ?, ?)",
                 (hall_id, event_date, title),
@@ -366,13 +404,21 @@ class EventCoordinatorEnv(BaseEnv):
             return {"status": "ok", "events": [dict(r) for r in rows]}
 
         if name == "invite_speaker":
-            speaker_id = str(arguments["speaker_id"])
-            event_date = str(arguments["event_date"])
+            raw_speaker_id = str(arguments["speaker_id"])
+            event_date = str(arguments["event_date"]).strip()
             speaker = self.conn.execute(
-                "SELECT * FROM ev_speakers WHERE speaker_id = ?", (speaker_id,)
+                "SELECT * FROM ev_speakers WHERE UPPER(speaker_id) = ?",
+                (normalize_entity_id(raw_speaker_id),),
             ).fetchone()
             if speaker is None:
-                return {"status": "error", "error": "NOT_FOUND", "message": f"Unknown speaker {speaker_id}"}
+                return {"status": "error", "error": "NOT_FOUND", "message": f"Unknown speaker {raw_speaker_id}"}
+            if str(speaker["status"]).strip().lower() == "cancelled":
+                return {
+                    "status": "error",
+                    "error": "SPEAKER_CANCELLED",
+                    "message": f"Speaker {speaker['speaker_id']} is cancelled and cannot be invited.",
+                }
+            speaker_id = str(speaker["speaker_id"])
             cur = self.conn.execute(
                 "INSERT INTO ev_speaker_invites (speaker_id, event_date) VALUES (?, ?)",
                 (speaker_id, event_date),
@@ -387,13 +433,13 @@ class EventCoordinatorEnv(BaseEnv):
             return {"status": "ok", "invites": [dict(r) for r in rows]}
 
         if name == "cancel_booking":
-            hall_id = str(arguments["hall_id"])
-            event_date = str(arguments["event_date"])
+            hall_id = normalize_entity_id(arguments["hall_id"])
+            event_date = str(arguments["event_date"]).strip()
             cur = self.conn.execute(
                 """
                 UPDATE ev_bookings
                 SET status = 'CANCELLED'
-                WHERE hall_id = ? AND event_date = ? AND UPPER(status) = 'CONFIRMED'
+                WHERE UPPER(hall_id) = ? AND event_date = ? AND UPPER(status) = 'CONFIRMED'
                 """,
                 (hall_id, event_date),
             )
@@ -436,11 +482,13 @@ class EventCoordinatorEnv(BaseEnv):
         budget_row = self.conn.execute(
             "SELECT budget_cap_inr FROM ev_budget WHERE id = 1"
         ).fetchone()
-        budget_cap = (
-            int(budget_row["budget_cap_inr"])
-            if budget_row is not None
-            else int(final_goal.get("budget_cap_inr", 50000))
-        )
+        if budget_row is None:
+            return {
+                "passed": False,
+                "reasons": ["Budget table ev_budget is not initialized (fail closed)."],
+                "duplicate_actions": 0,
+            }
+        budget_cap = int(budget_row["budget_cap_inr"])
 
         speaker_rows = self.conn.execute("SELECT speaker_id, status FROM ev_speakers").fetchall()
         if speaker_rows:
@@ -482,8 +530,18 @@ class EventCoordinatorEnv(BaseEnv):
                 reasons.append(
                     f"Booking event_date mismatch: expected {expected_date}, got {latest['event_date']}."
                 )
+            min_capacity = final_goal.get("min_capacity")
+            if min_capacity is not None:
+                h_row = self.conn.execute(
+                    "SELECT capacity FROM ev_halls WHERE UPPER(hall_id) = ?",
+                    (normalize_entity_id(latest["hall_id"]),),
+                ).fetchone()
+                if h_row is None or int(h_row["capacity"]) < int(min_capacity):
+                    reasons.append(
+                        f"Booked hall {latest['hall_id']} does not meet min_capacity {min_capacity}."
+                    )
             matching_emails = [
-                e for e in emails if str(e["hall_id"]) == str(latest["hall_id"])
+                e for e in emails if normalize_entity_id(e["hall_id"]) == normalize_entity_id(latest["hall_id"])
             ]
             if not matching_emails:
                 reasons.append(
@@ -495,24 +553,37 @@ class EventCoordinatorEnv(BaseEnv):
         if require_calendar and not calendar:
             reasons.append("No calendar event found in ev_calendar.")
         elif calendar:
+            if not str(calendar[-1]["title"] or "").strip():
+                reasons.append("Calendar event title must be non-empty.")
             if str(calendar[-1]["event_date"]) != expected_date:
                 reasons.append(
                     f"Calendar event_date mismatch: expected {expected_date}, got {calendar[-1]['event_date']}."
                 )
-            if active_bookings and str(calendar[-1]["hall_id"]) != str(active_bookings[-1]["hall_id"]):
+            if active_bookings and normalize_entity_id(calendar[-1]["hall_id"]) != normalize_entity_id(active_bookings[-1]["hall_id"]):
                 reasons.append(
                     f"Calendar hall_id mismatch: expected {active_bookings[-1]['hall_id']}, got {calendar[-1]['hall_id']}."
                 )
         if duplicate_calendar > 0:
             reasons.append(f"Duplicate calendar events detected: {duplicate_calendar}.")
 
-        invited_ids = set(invite_counts.keys())
-        missing_speakers = sorted(required_speakers - invited_ids)
+        invited_ids = {normalize_entity_id(sid) for sid in invite_counts.keys()}
+        required_norm = {normalize_entity_id(sid) for sid in required_speakers}
+        cancelled_norm = {normalize_entity_id(sid) for sid in cancelled_speakers}
+        missing_speakers = sorted(required_norm - invited_ids)
         if missing_speakers:
             reasons.append(f"Missing required speaker invites: {missing_speakers}.")
-        wrong_cancelled = sorted(cancelled_speakers & invited_ids)
+        wrong_cancelled = sorted(cancelled_norm & invited_ids)
         if wrong_cancelled:
             reasons.append(f"Cancelled speaker(s) were invited: {wrong_cancelled}.")
+        wrong_invite_dates = [
+            f"{row['speaker_id']}:{row['event_date']}"
+            for row in invites
+            if str(row["event_date"]) != expected_date
+        ]
+        if wrong_invite_dates:
+            reasons.append(
+                f"Speaker invite event_date mismatch (expected {expected_date}): {wrong_invite_dates}."
+            )
         if duplicate_invites > 0:
             reasons.append(f"Duplicate speaker invites detected: {duplicate_invites}.")
 
