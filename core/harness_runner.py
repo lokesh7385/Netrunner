@@ -37,18 +37,55 @@ def _compact_tool_content(result: dict[str, Any], limit: int = _MAX_TOOL_CONTENT
     )
 
 
-def _trim_messages(messages: list[dict[str, Any]], keep_recent: int = _MAX_RECENT_MESSAGES) -> list[dict[str, Any]]:
+def _summarize_dropped_messages(dropped: list[dict[str, Any]], max_items: int = 12) -> list[str]:
+    """Build compact, zero-LLM-cost summary bullets for trimmed history turns."""
+    bullets: list[str] = []
+    for msg in dropped:
+        role = msg.get("role")
+        if role == "assistant":
+            for tc in msg.get("tool_calls") or []:
+                fn = tc.get("function") or {}
+                name = fn.get("name", "tool")
+                args_preview = str(fn.get("arguments", "{}"))[:80]
+                bullets.append(f"called {name}({args_preview})")
+            content = (msg.get("content") or "").strip()
+            if content and not msg.get("tool_calls"):
+                bullets.append(f"assistant: {content[:80]}")
+        elif role == "tool":
+            raw = str(msg.get("content") or "")
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    status = parsed.get("error") or parsed.get("status") or "ok"
+                    bullets.append(f"-> {status}")
+                    continue
+            except Exception:
+                pass
+            bullets.append(f"-> {raw[:60]}")
+        elif role == "user":
+            content = (msg.get("content") or "").strip()
+            if content:
+                bullets.append(f"note: {content[:100]}")
+    return bullets[-max_items:]
+
+
+def _trim_messages(
+    messages: list[dict[str, Any]],
+    keep_recent: int = _MAX_RECENT_MESSAGES,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Keep pinned system Ledger + initial goal + latest complete turns.
 
-    Advances the trim boundary past orphaned ``role='tool'`` entries so
-    OpenAI/Gemini tool-call message pairs remain valid.
+    Returns ``(trimmed_messages, dropped_messages)`` and advances the cut
+    boundary past orphaned ``role='tool'`` entries so tool-call pairs stay valid.
     """
     if len(messages) <= 2 + keep_recent:
-        return messages
+        return messages, []
     start = len(messages) - keep_recent
     while start < len(messages) and messages[start].get("role") == "tool":
         start += 1
-    return messages[:2] + messages[start:]
+    if start <= 2:
+        return messages, []
+    return messages[:2] + messages[start:], messages[2:start]
 
 
 def _validate_run_id(run_id: str | None) -> str:
@@ -169,6 +206,7 @@ class HarnessRunner:
             goal_change_seen = False
             steps_taken = 0
             retry_exhausted_reason: str | None = None
+            rolling_summary: list[str] = []
             final_report: dict[str, Any] = {
                 "passed": False,
                 "reasons": ["Max steps reached before verification passed."],
@@ -205,12 +243,21 @@ class HarnessRunner:
                         }
                     )
 
-                # Always pin the latest ledger block at message[0] and trim old turns.
+                # Trim old turns into a zero-cost rolling summary and pin Ledger at message[0].
+                messages, dropped = _trim_messages(messages)
+                if dropped:
+                    rolling_summary.extend(_summarize_dropped_messages(dropped))
+                    rolling_summary = rolling_summary[-12:]
+                sys_prompt = self._build_system_prompt(ledger)
+                if rolling_summary:
+                    sys_prompt += (
+                        "\n\n[EARLIER STEPS SUMMARY]:\n"
+                        + "\n".join(f"- {item}" for item in rolling_summary)
+                    )
                 messages[0] = {
                     "role": "system",
-                    "content": self._build_system_prompt(ledger),
+                    "content": sys_prompt,
                 }
-                messages = _trim_messages(messages)
 
                 response = self.llm.chat_with_tools(
                     messages=messages,
