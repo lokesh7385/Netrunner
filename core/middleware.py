@@ -80,6 +80,11 @@ def _is_ambiguous_exception(exc: BaseException) -> bool:
     )
 
 
+_RECONCILE_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
+    "team": ("assigned_team",),
+}
+
+
 def _record_matches_key_args(record: Any, key_args: dict[str, Any]) -> bool:
     """Return True only on exact typed field match with non-negative record status."""
     if not key_args or not isinstance(record, dict):
@@ -99,10 +104,14 @@ def _record_matches_key_args(record: Any, key_args: dict[str, Any]) -> bool:
         if status_val in {"error", "failed", "failure", "rejected", "cancelled", "canceled", "pending", "unknown"}:
             return False
 
-    return all(
-        k in norm_record and norm_record[k] == val
-        for k, val in non_empty_args.items()
-    )
+    for k, val in non_empty_args.items():
+        if k in norm_record and norm_record[k] == val:
+            continue
+        aliases = _RECONCILE_FIELD_ALIASES.get(k, ())
+        if any(alias in norm_record and norm_record[alias] == val for alias in aliases):
+            continue
+        return False
+    return True
 
 
 def _extract_candidate_records(read_result: Any) -> list[dict[str, Any]]:
@@ -129,17 +138,21 @@ _DEFAULT_RECONCILIATION_SOURCES: dict[str, list[tuple[str, str]]] = {
     # event_coordinator
     "book_hall": [("get_booking_status", "bookings")],
     "add_calendar_event": [("get_calendar", "events")],
-    "invite_speaker": [("check_speaker_invites", "invites")],
+    "invite_speaker": [("list_speakers", "invites"), ("check_speaker_invites", "invites")],
     # order_refund
     "issue_refund": [("check_refund_ledger", "refunds")],
     "create_replacement_order": [("check_refund_ledger", "replacements")],
+    "send_customer_email": [("check_customer_emails", "emails")],
     # ticket_triage
+    "assign_team": [("get_ticket", "ticket"), ("list_tickets", "tickets")],
     "escalate_ticket": [("check_escalation_log", "escalations")],
+    "post_status_update": [("check_status_updates", "status_updates")],
     # web_research
     "save_shortlist_item": [("get_shortlist", "items")],
     # unseen_vendor_check
     "record_security_review": [("check_approval_log", "security_reviews")],
     "approve_vendor": [("check_approval_log", "approvals")],
+    "notify_procurement": [("check_notifications", "notifications")],
 }
 
 _KNOWN_MUTATING_TOOLS: frozenset[str] = frozenset(
@@ -173,9 +186,11 @@ _KNOWN_READ_TOOLS: frozenset[str] = frozenset(
         "get_order",
         "check_refund_ledger",
         "list_inventory",
+        "check_customer_emails",
         "list_tickets",
         "get_ticket",
         "check_escalation_log",
+        "check_status_updates",
         "web_search",
         "web_scrape",
         "get_shortlist",
@@ -183,6 +198,7 @@ _KNOWN_READ_TOOLS: frozenset[str] = frozenset(
         "get_vendor",
         "check_approval_log",
         "get_constraints",
+        "check_notifications",
     }
 )
 

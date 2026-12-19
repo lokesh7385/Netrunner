@@ -106,6 +106,15 @@ class TicketTriageEnv(BaseEnv):
                 is_mutating=False,
             ),
             ToolSpec(
+                name="check_status_updates",
+                description="Read posted ticket status updates (source of truth after timeouts).",
+                parameters={
+                    "type": "object",
+                    "properties": {"ticket_id": {"type": "string"}},
+                },
+                is_mutating=False,
+            ),
+            ToolSpec(
                 name="assign_team",
                 description="Assign a ticket to an engineering team.",
                 parameters={
@@ -208,6 +217,19 @@ class TicketTriageEnv(BaseEnv):
         if name == "check_escalation_log":
             rows = self.conn.execute("SELECT * FROM tkt_escalations ORDER BY id ASC").fetchall()
             return {"status": "ok", "escalations": [dict(r) for r in rows]}
+
+        if name == "check_status_updates":
+            ticket_id = arguments.get("ticket_id")
+            if ticket_id is not None and str(ticket_id).strip():
+                rows = self.conn.execute(
+                    "SELECT * FROM tkt_status_updates WHERE ticket_id = ? ORDER BY id ASC",
+                    (str(ticket_id).strip(),),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT * FROM tkt_status_updates ORDER BY id ASC"
+                ).fetchall()
+            return {"status": "ok", "status_updates": [dict(r) for r in rows]}
 
         if name == "assign_team":
             ticket_id = str(arguments["ticket_id"])

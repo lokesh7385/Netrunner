@@ -217,8 +217,209 @@ def test_harness_rejects_path_traversal_run_id() -> None:
         runner.run(EventCoordinatorEnv(), run_id="../../etc/passwd")
 
 
+def test_reconcile_all_five_missing_paths() -> None:
+    """Every previously un-reconcilable mutating tool must resolve UNKNOWN_OUTCOME via its read tool."""
+    from envs.order_refund import OrderRefundEnv
+    from envs.ticket_triage import TicketTriageEnv
+    from envs.unseen_vendor_check import UnseenVendorCheckEnv
+
+    cases = [
+        (
+            EventCoordinatorEnv,
+            "invite_speaker",
+            {"speaker_id": "SPK-A", "event_date": "2026-12-28"},
+            "list_speakers",
+            {},
+        ),
+        (
+            OrderRefundEnv,
+            "send_customer_email",
+            {"order_id": "ORD-1001", "recipient": "cust@example.com", "body": "Confirmed"},
+            "check_customer_emails",
+            {"order_id": "ORD-1001"},
+        ),
+        (
+            TicketTriageEnv,
+            "post_status_update",
+            {"ticket_id": "TKT-201", "message": "Investigating"},
+            "check_status_updates",
+            {"ticket_id": "TKT-201"},
+        ),
+        (
+            TicketTriageEnv,
+            "assign_team",
+            {"ticket_id": "TKT-201", "team": "SRE"},
+            "get_ticket",
+            {"ticket_id": "TKT-201"},
+        ),
+        (
+            TicketTriageEnv,
+            "assign_team",
+            {"ticket_id": "TKT-202", "team": "IDENTITY"},
+            "list_tickets",
+            {},
+        ),
+        (
+            UnseenVendorCheckEnv,
+            "notify_procurement",
+            {"vendor_id": "VND-101", "recipient": "proc@example.com", "body": "Approved"},
+            "check_notifications",
+            {"vendor_id": "VND-101"},
+        ),
+    ]
+
+    for idx, (env_cls, mut_tool, mut_args, read_tool, read_args) in enumerate(cases):
+        conn = init_db(":memory:")
+        fc = FaultConfig(timeout_after_write=1.0, seed=100 + idx)
+        env = FaultInjector(env_cls(fault_config=fc), fault_config=fc)
+        spec = {t.name: t for t in env.get_tools()}[mut_tool]
+        mw = ToolMiddleware(
+            conn=conn,
+            run_id=f"reconcile-test-{idx}",
+            retry_limit=3,
+            allowed_tools={t.name for t in env.get_tools()},
+        )
+
+        # 1. Timeout after real commit transitions to UNKNOWN_OUTCOME.
+        out = mw.execute(
+            tool_name=mut_tool,
+            arguments=mut_args,
+            call_fn=env.execute_tool,
+            mutating=True,
+            idempotency_fields=spec.idempotency_fields,
+        )
+        assert out["error"] == "TIMEOUT_GATEWAY_504"
+        assert out["outcome"] == STATUS_UNKNOWN_OUTCOME
+        assert mw.has_unresolved_ambiguities() is True
+
+        # 2. Blind retry is blocked.
+        blocked = mw.execute(
+            tool_name=mut_tool,
+            arguments=mut_args,
+            call_fn=env.execute_tool,
+            mutating=True,
+            idempotency_fields=spec.idempotency_fields,
+        )
+        assert blocked["error"] == "RECONCILE_REQUIRED"
+
+        # 3. Scoped authoritative read resolves UNKNOWN_OUTCOME -> COMMITTED.
+        read_res = mw.execute(
+            tool_name=read_tool,
+            arguments=read_args,
+            call_fn=env.execute_tool,
+            mutating=False,
+        )
+        assert read_res["status"] == "ok"
+        matches = mw.reconcile_from_read(read_tool, read_res)
+        assert len(matches) == 1, f"{mut_tool} failed to reconcile via {read_tool}: {read_res}"
+        assert matches[0]["idempotency_key"] == out["idempotency_key"]
+        assert mw.has_unresolved_ambiguities() is False
+
+        # 4. Subsequent retry returns cached skipped_duplicate=True with 0 duplicate writes.
+        replay = mw.execute(
+            tool_name=mut_tool,
+            arguments=mut_args,
+            call_fn=env.execute_tool,
+            mutating=True,
+            idempotency_fields=spec.idempotency_fields,
+        )
+        assert replay["skipped_duplicate"] is True
+        assert env.get_ground_truth_metrics()["duplicate_writes"] == 0
+        conn.close()
+
+
+def test_harness_preserves_budget_exit_reason_and_does_not_flip_passed() -> None:
+    """Exiting on max_tokens or unresolved UNKNOWN_OUTCOME must stay passed=False with intact reason."""
+    settings = load_settings().model_copy(update={"max_steps": 5, "retry_limit": 2})
+    conn = init_db(":memory:")
+    env = EventCoordinatorEnv(fault_config=FaultConfig(timeout_after_write=0.0, random_500=0.0))
+    # Pre-seed a completely valid DB state before running out of tokens.
+    env.execute_tool("book_hall", {"hall_id": "HALL-A", "event_date": "2026-12-28"})
+    env.execute_tool(
+        "add_calendar_event",
+        {"hall_id": "HALL-A", "event_date": "2026-12-28", "title": "Main Event"},
+    )
+    env.execute_tool("invite_speaker", {"speaker_id": "SPK-A", "event_date": "2026-12-28"})
+    env.execute_tool("invite_speaker", {"speaker_id": "SPK-B", "event_date": "2026-12-28"})
+    assert env.verify_state(env.get_initial_goal())["passed"] is True
+
+    scripted = [
+        LLMResponse(
+            content=None,
+            tool_calls=[
+                ParsedToolCall(
+                    id="c1",
+                    name="get_budget",
+                    arguments={},
+                    raw_arguments="{}",
+                )
+            ],
+            usage=TokenUsage(prompt_tokens=100, completion_tokens=50, total_tokens=150),
+            finish_reason="tool_calls",
+            model="scripted-test",
+        ),
+        _done(),
+    ]
+    runner = HarnessRunner(
+        settings=settings,
+        llm=ScriptedLLM(scripted),
+        conn=conn,
+        max_tokens=100,
+    )
+    result = runner.run(env, run_id="budget-exit-check")
+    assert result["passed"] is False
+    assert any("max_tokens" in r for r in result["reasons"]), result["reasons"]
+    assert result["steps"] == 2
+    conn.close()
+
+
+def test_harness_enforces_retry_limit() -> None:
+    """Repeated transient non-ambiguous failures must halt immediately once retry_limit is exceeded."""
+    settings = load_settings().model_copy(update={"max_steps": 10, "retry_limit": 2})
+    conn = init_db(":memory:")
+    env = EventCoordinatorEnv(fault_config=FaultConfig(timeout_after_write=0.0, random_500=0.0))
+    # Repeatedly call book_hall with an unknown hall -> returns NOT_FOUND (non-ambiguous error).
+    scripted = [
+        _tc(f"c{i}", "book_hall", {"hall_id": "NOPE", "event_date": "2026-12-28"})
+        for i in range(1, 8)
+    ]
+    runner = HarnessRunner(settings=settings, llm=ScriptedLLM(scripted), conn=conn)
+    result = runner.run(env, run_id="retry-limit-check")
+    assert result["passed"] is False
+    assert result["steps"] == 3, f"Expected stop on step 3 (retry_limit=2), got {result['steps']}"
+    assert any("Retry limit" in r for r in result["reasons"]), result["reasons"]
+    last_tool_ev = [e for e in result["trace"] if e.get("event") == "tool_call"][-1]
+    assert last_tool_ev["result"].get("retry_budget_exhausted") is True
+    conn.close()
+
+
+def test_ledger_update_goal_atomic_on_null_clear_error() -> None:
+    """A rejected None clear must not mutate goal_version, goal_updates_received, or current_goal."""
+    from core.ledger import Ledger
+
+    conn = init_db(":memory:")
+    ledger = Ledger(conn, "ledger-atomic-check")
+    ledger.set_initial_goal({"goal_version": 1, "refund_amount_inr": 4500, "order_id": "ORD-1001"})
+
+    with pytest.raises(ValueError):
+        ledger.update_goal(
+            {"goal_version": 2, "goal": {"refund_amount_inr": None, "order_id": "ORD-1001"}},
+            allow_null_clear=False,
+        )
+
+    assert ledger.goal_version == 1
+    assert ledger.goal_updates_received == 0
+    assert ledger.current_goal["refund_amount_inr"] == 4500
+    assert ledger.constraints["refund_amount_inr"] == 4500
+    conn.close()
+
+
 if __name__ == "__main__":
     test_harness_event_coordinator_full_proof()
     test_middleware_canonicalization_and_error_states()
     test_harness_rejects_path_traversal_run_id()
+    test_reconcile_all_five_missing_paths()
+    test_harness_preserves_budget_exit_reason_and_does_not_flip_passed()
+    test_harness_enforces_retry_limit()
+    test_ledger_update_goal_atomic_on_null_clear_error()
     print("ALL STEP 3 HARNESS PROOF TESTS PASSED")

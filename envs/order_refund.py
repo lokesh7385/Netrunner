@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -121,6 +122,15 @@ class OrderRefundEnv(BaseEnv):
                 is_mutating=False,
             ),
             ToolSpec(
+                name="check_customer_emails",
+                description="Read sent customer confirmation emails (source of truth after timeouts).",
+                parameters={
+                    "type": "object",
+                    "properties": {"order_id": {"type": "string"}},
+                },
+                is_mutating=False,
+            ),
+            ToolSpec(
                 name="issue_refund",
                 description="Issue a monetary refund for an order.",
                 parameters={
@@ -230,9 +240,36 @@ class OrderRefundEnv(BaseEnv):
             rows = self.conn.execute("SELECT * FROM ord_inventory ORDER BY sku ASC").fetchall()
             return {"status": "ok", "inventory": [dict(r) for r in rows]}
 
+        if name == "check_customer_emails":
+            order_id = arguments.get("order_id")
+            if order_id is not None and str(order_id).strip():
+                rows = self.conn.execute(
+                    "SELECT * FROM ord_emails WHERE order_id = ? ORDER BY id ASC",
+                    (str(order_id).strip(),),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT * FROM ord_emails ORDER BY id ASC"
+                ).fetchall()
+            return {"status": "ok", "emails": [dict(r) for r in rows]}
+
         if name == "issue_refund":
             order_id = str(arguments["order_id"])
-            amount = int(arguments["amount_inr"])
+            norm_oid = unicodedata.normalize("NFKC", order_id).strip().upper()
+            order = self.conn.execute(
+                "SELECT 1 FROM ord_orders WHERE UPPER(order_id) = ?", (norm_oid,)
+            ).fetchone()
+            if order is None:
+                return {"status": "error", "error": "NOT_FOUND", "message": f"Unknown order {order_id}"}
+            raw_amount = arguments.get("amount_inr")
+            if isinstance(raw_amount, bool) or raw_amount is None:
+                return {"status": "error", "error": "INVALID_AMOUNT", "message": "amount_inr must be a positive integer"}
+            try:
+                amount = int(raw_amount)
+            except (TypeError, ValueError):
+                return {"status": "error", "error": "INVALID_AMOUNT", "message": "amount_inr must be a positive integer"}
+            if amount <= 0:
+                return {"status": "error", "error": "INVALID_AMOUNT", "message": "amount_inr must be positive"}
             reason = str(arguments["reason"])
             cur = self.conn.execute(
                 "INSERT INTO ord_refunds (order_id, amount_inr, reason) VALUES (?, ?, ?)",
@@ -243,6 +280,12 @@ class OrderRefundEnv(BaseEnv):
 
         if name == "create_replacement_order":
             order_id = str(arguments["order_id"])
+            norm_oid = unicodedata.normalize("NFKC", order_id).strip().upper()
+            order = self.conn.execute(
+                "SELECT 1 FROM ord_orders WHERE UPPER(order_id) = ?", (norm_oid,)
+            ).fetchone()
+            if order is None:
+                return {"status": "error", "error": "NOT_FOUND", "message": f"Unknown order {order_id}"}
             sku = str(arguments["sku"])
             item = self.conn.execute("SELECT * FROM ord_inventory WHERE sku = ?", (sku,)).fetchone()
             if item is None or int(item["stock_qty"]) <= 0:
@@ -258,6 +301,12 @@ class OrderRefundEnv(BaseEnv):
 
         if name == "send_customer_email":
             order_id = str(arguments["order_id"])
+            norm_oid = unicodedata.normalize("NFKC", order_id).strip().upper()
+            order = self.conn.execute(
+                "SELECT 1 FROM ord_orders WHERE UPPER(order_id) = ?", (norm_oid,)
+            ).fetchone()
+            if order is None:
+                return {"status": "error", "error": "NOT_FOUND", "message": f"Unknown order {order_id}"}
             recipient = str(arguments["recipient"])
             body = str(arguments["body"])
             cur = self.conn.execute(
@@ -305,11 +354,18 @@ class OrderRefundEnv(BaseEnv):
         duplicate_actions = duplicate_refunds + duplicate_replacements + duplicate_emails
 
         if expected == "refund":
+            expected_amount = (
+                int(order_row["amount_inr"])
+                if order_row is not None
+                else final_goal.get("refund_amount_inr")
+            )
             if not refunds:
                 reasons.append(f"No refund issued for {order_id}.")
-            elif order_row is not None and int(refunds[-1]["amount_inr"]) != int(order_row["amount_inr"]):
+            elif expected_amount is None:
+                reasons.append(f"Unable to verify refund amount for {order_id}: missing order row and goal amount.")
+            elif int(refunds[-1]["amount_inr"]) != int(expected_amount):
                 reasons.append(
-                    f"Refund amount mismatch for {order_id}: expected INR {order_row['amount_inr']}, "
+                    f"Refund amount mismatch for {order_id}: expected INR {expected_amount}, "
                     f"got INR {refunds[-1]['amount_inr']}."
                 )
             if duplicate_refunds > 0:

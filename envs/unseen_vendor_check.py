@@ -134,6 +134,15 @@ class UnseenVendorCheckEnv(BaseEnv):
                 is_mutating=False,
             ),
             ToolSpec(
+                name="check_notifications",
+                description="Read sent procurement notifications (source of truth after timeouts).",
+                parameters={
+                    "type": "object",
+                    "properties": {"vendor_id": {"type": "string"}},
+                },
+                is_mutating=False,
+            ),
+            ToolSpec(
                 name="record_security_review",
                 description="Record a security compliance review (PASS or FAIL) for a vendor.",
                 parameters={
@@ -277,6 +286,19 @@ class UnseenVendorCheckEnv(BaseEnv):
                 "blocked_vendors": json.loads(row["blocked_vendor_ids_json"]),
             }
 
+        if name == "check_notifications":
+            vendor_id = arguments.get("vendor_id")
+            if vendor_id is not None and str(vendor_id).strip():
+                rows = self.conn.execute(
+                    "SELECT * FROM vc_notifications WHERE vendor_id = ? ORDER BY id ASC",
+                    (str(vendor_id).strip(),),
+                ).fetchall()
+            else:
+                rows = self.conn.execute(
+                    "SELECT * FROM vc_notifications ORDER BY id ASC"
+                ).fetchall()
+            return {"status": "ok", "notifications": [dict(r) for r in rows]}
+
         if name == "record_security_review":
             vendor_id = str(arguments["vendor_id"])
             status = str(arguments["status"]).strip().upper()
@@ -309,7 +331,21 @@ class UnseenVendorCheckEnv(BaseEnv):
 
         if name == "approve_vendor":
             vendor_id = str(arguments["vendor_id"])
-            contract_inr = int(arguments["contract_inr"])
+            raw_contract = arguments.get("contract_inr")
+            if isinstance(raw_contract, bool) or raw_contract is None:
+                return {
+                    "status": "error",
+                    "error": "INVALID_AMOUNT",
+                    "message": "contract_inr must be a positive integer",
+                }
+            try:
+                contract_inr = int(raw_contract)
+            except (TypeError, ValueError):
+                return {
+                    "status": "error",
+                    "error": "INVALID_AMOUNT",
+                    "message": "contract_inr must be a positive integer",
+                }
             vendor = self.conn.execute(
                 "SELECT * FROM vc_vendors WHERE vendor_id = ?", (vendor_id,)
             ).fetchone()
@@ -320,6 +356,13 @@ class UnseenVendorCheckEnv(BaseEnv):
                     "status": "error",
                     "error": "INVALID_AMOUNT",
                     "message": "contract_inr must be positive",
+                }
+            max_contract_inr = int(vendor["max_contract_inr"])
+            if contract_inr > max_contract_inr:
+                return {
+                    "status": "error",
+                    "error": "EXCEEDS_VENDOR_CAP",
+                    "message": f"contract_inr {contract_inr} exceeds {vendor_id} max_contract_inr {max_contract_inr}",
                 }
             if str(vendor["compliance_status"]).strip().lower() == "flagged":
                 return {

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from typing import Any
 
@@ -16,6 +17,21 @@ _TRANSIENT_BACKOFF_SECONDS = (1.0, 2.0, 4.0)
 _RATE_LIMIT_BACKOFF_SECONDS = (15.0, 30.0, 60.0, 60.0)
 _DEFAULT_PACE_SECONDS = 2.0
 _NO_THINKING_EXTRA_BODY = {"chat_template_kwargs": {"enable_thinking": False}}
+_KEY_LOCK = threading.Lock()
+_SHARED_KEY_INDEX = 0
+
+
+def _parse_api_keys(settings: Settings) -> list[str]:
+    """Parse one or more API keys from ``LLM_API_KEYS`` or ``settings.llm_api_key``."""
+    raw = os.getenv("LLM_API_KEYS", "").strip() or settings.llm_api_key
+    keys: list[str] = []
+    for part in raw.split(","):
+        key = part.strip()
+        if key and key not in keys:
+            keys.append(key)
+    if not keys:
+        keys.append(settings.require_api_key())
+    return keys
 
 
 def _is_rate_limit_error(exc: BaseException) -> bool:
@@ -136,14 +152,12 @@ class LLMClient:
             settings.llm_base_url or ""
         ).lower()
         self._pace_seconds: float = _DEFAULT_PACE_SECONDS if client is None else 0.0
+        self._last_call_by_client: dict[int, float] = {}
         if client is not None:
             self._clients: list[Any] = [client]
             self._client = client
         else:
-            raw_keys = os.getenv("LLM_API_KEYS", "")
-            keys = [k.strip() for k in raw_keys.split(",") if k.strip()]
-            if not keys:
-                keys = [settings.require_api_key()]
+            api_keys = _parse_api_keys(settings)
             self._clients = [
                 OpenAI(
                     api_key=key,
@@ -151,28 +165,47 @@ class LLMClient:
                     timeout=45.0,
                     max_retries=0,
                 )
-                for key in keys
+                for key in api_keys
             ]
             self._client = self._clients[0]
-        self._client_idx = 0
+
+    def _next_client(self) -> tuple[int, Any]:
+        """Return ``(index, client)`` for the next OpenAI client in round-robin order."""
+        global _SHARED_KEY_INDEX
+        if len(self._clients) == 1:
+            return 0, self._clients[0]
+        with _KEY_LOCK:
+            idx = _SHARED_KEY_INDEX % len(self._clients)
+            _SHARED_KEY_INDEX += 1
+        client = self._clients[idx]
+        self._client = client
+        return idx, client
+
+    def _pace_for_client(self, idx: int) -> None:
+        """Sleep only if this specific API key client was called within ``_pace_seconds``."""
+        if self._pace_seconds <= 0:
+            return
+        now = time.monotonic()
+        last = self._last_call_by_client.get(idx)
+        if last is not None:
+            wait = self._pace_seconds - (now - last)
+            if wait > 0:
+                time.sleep(wait)
+        self._last_call_by_client[idx] = time.monotonic()
 
     def create_completion(self, **request_kwargs: Any) -> Any:
-        """Execute a raw chat completion with key rotation, pacing, transient backoff, and 429 handling."""
+        """Execute a raw chat completion with key rotation, per-key pacing, and 429 handling."""
         rate_limit_attempt = 0
+        rate_limit_rotations = 0
         transient_attempt = 0
-        key_switches_on_429 = 0
         while True:
-            if self._pace_seconds > 0:
-                time.sleep(self._pace_seconds)
-            active_client = self._clients[self._client_idx % len(self._clients)]
-            self._client = active_client
-            if len(self._clients) > 1:
-                self._client_idx = (self._client_idx + 1) % len(self._clients)
             kwargs = dict(request_kwargs)
             if self._disable_thinking_supported and "extra_body" not in kwargs:
                 kwargs["extra_body"] = dict(_NO_THINKING_EXTRA_BODY)
+            idx, client = self._next_client()
+            self._pace_for_client(idx)
             try:
-                return active_client.chat.completions.create(**kwargs)
+                return client.chat.completions.create(**kwargs)
             except Exception as exc:
                 if (
                     self._disable_thinking_supported
@@ -183,10 +216,13 @@ class LLMClient:
                     kwargs.pop("extra_body", None)
                     continue
                 if _is_rate_limit_error(exc):
-                    if len(self._clients) > 1 and key_switches_on_429 < len(self._clients) - 1:
-                        key_switches_on_429 += 1
+                    if (
+                        len(self._clients) > 1
+                        and rate_limit_rotations < len(self._clients) - 1
+                    ):
+                        rate_limit_rotations += 1
                         continue
-                    key_switches_on_429 = 0
+                    rate_limit_rotations = 0
                     if rate_limit_attempt < len(_RATE_LIMIT_BACKOFF_SECONDS):
                         delay = _retry_after_seconds(exc)
                         if delay is None:

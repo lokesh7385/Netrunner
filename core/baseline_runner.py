@@ -61,7 +61,7 @@ def _build_env(
     else:
         raise ValueError(
             f"Unknown env_name {env_name!r}. Expected one of: "
-            "event_coordinator, order_refund, ticket_triage, web_research, unseen_vendor_check."
+            "event_coordinator, order_refund, ticket_triage, unseen_vendor_check, web_research."
         )
     return FaultInjector(raw_env, fault_config=fault_config), olostep_client
 

@@ -229,8 +229,12 @@ class FaultInjector(BaseEnv):
             )
             return dict(ERROR_INTERNAL_500)
 
-        # 3. Capture pre-write snapshot if stale_read is enabled.
+        # 3. Capture pre-write snapshot if stale_read is enabled (with rollback on failed write).
+        prev_stale_cache: dict[str, dict[str, Any]] | None = None
+        prev_stale_pending: set[str] | None = None
         if is_mutating:
+            prev_stale_cache = dict(self._stale_cache)
+            prev_stale_pending = set(self._stale_pending)
             self._capture_pre_write_reads()
 
         # 4. Execute real tool against SQLite (so timeout-after-write truly commits!).
@@ -239,6 +243,9 @@ class FaultInjector(BaseEnv):
         is_failed = isinstance(result, dict) and (
             result.get("status") == "error" or bool(result.get("error"))
         )
+        if is_mutating and is_failed and prev_stale_cache is not None and prev_stale_pending is not None:
+            self._stale_cache = prev_stale_cache
+            self._stale_pending = prev_stale_pending
         is_duplicate = False
         if is_mutating and not is_failed:
             key = (name, args_hash)
