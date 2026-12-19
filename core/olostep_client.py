@@ -33,6 +33,57 @@ def _make_cache_key(operation: str, params: dict[str, Any]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+_SCRAPE_KEYWORDS = (
+    "₹",
+    "inr",
+    "rs.",
+    "price",
+    "projector",
+    "wifi",
+    "wi-fi",
+    "meeting",
+    "conference",
+)
+
+
+def _smart_truncate_markdown(
+    markdown: str, max_chars: int = 4500, head_chars: int = 1500
+) -> tuple[str, bool]:
+    """Return first ``head_chars`` plus keyword-matching lines up to ``max_chars``."""
+    text = markdown or ""
+    if not max_chars or len(text) <= max_chars:
+        return text, False
+
+    head = text[:head_chars]
+    remaining = text[head_chars:]
+    matched_lines: list[str] = []
+    seen: set[str] = set()
+    budget = max_chars - len(head) - 64
+
+    for raw_line in remaining.splitlines():
+        line = " ".join(raw_line.strip().split())
+        if not line:
+            continue
+        low = line.lower()
+        if not any(kw in low for kw in _SCRAPE_KEYWORDS):
+            continue
+        if line in seen:
+            continue
+        seen.add(line)
+        clipped = line[:300]
+        if len(clipped) + 1 > budget:
+            break
+        matched_lines.append(clipped)
+        budget -= len(clipped) + 1
+        if budget <= 0:
+            break
+
+    if not matched_lines:
+        return text[:max_chars], True
+    combined = f"{head}\n\n[KEY MATCHING LINES]\n" + "\n".join(matched_lines)
+    return combined[:max_chars], True
+
+
 def _normalize_links(raw_links: Any) -> list[dict[str, Any]]:
     """Convert SDK link items (dicts or objects) into JSON-safe dicts."""
     if not raw_links:
@@ -136,18 +187,19 @@ class OlostepClient:
         self._conn.commit()
 
     def web_search(self, query: str, limit: int = 5) -> dict[str, Any]:
-        """Search the web via Olostep and return structured links plus ``credits_consumed``."""
+        """Search the web via Olostep (cache-first) and return links plus ``credits_consumed``."""
         params = {"query": query, "limit": int(limit)}
         cache_key = _make_cache_key("web_search", params)
 
-        if not self.live_olostep:
-            cached = self._read_cache(cache_key)
-            if cached is None:
-                raise KeyError(
-                    f"No cached Olostep web_search response for query={query!r}, limit={limit}. "
-                    "Run once with live_olostep=True to populate the cache."
-                )
+        cached = self._read_cache(cache_key)
+        if cached is not None:
             return cached
+
+        if not self.live_olostep:
+            raise KeyError(
+                f"No cached Olostep web_search response for query={query!r}, limit={limit}. "
+                "Run once with live_olostep=True to populate the cache."
+            )
 
         result = self._get_live_client().searches.create(query=query, limit=limit)
         payload = {
@@ -159,20 +211,30 @@ class OlostepClient:
         self._write_cache(cache_key, "web_search", params, payload)
         return payload
 
-    def web_scrape(self, url: str, max_age: int = 0) -> dict[str, Any]:
-        """Scrape a URL as clean markdown via Olostep and return ``credits_consumed``."""
+    def web_scrape(self, url: str, max_age: int = 0, max_chars: int = 4500) -> dict[str, Any]:
+        """Scrape a URL as clean markdown via Olostep (cache-first) with smart truncation.
+
+        Full raw markdown is stored in ``olostep_cache``; the returned ``markdown``
+        keeps the first 1,500 chars plus price/amenity keyword lines up to ``max_chars``.
+        """
         del max_age  # Olostep SDK scrapes.create() does not accept max_age; ignore in cache key.
         params = {"url": url}
         cache_key = _make_cache_key("web_scrape", params)
 
+        cached = self._read_cache(cache_key)
+        if cached is not None:
+            md, truncated = _smart_truncate_markdown(cached.get("markdown", ""), max_chars=max_chars)
+            out = dict(cached)
+            out["markdown"] = md
+            if truncated:
+                out["truncated"] = True
+            return out
+
         if not self.live_olostep:
-            cached = self._read_cache(cache_key)
-            if cached is None:
-                raise KeyError(
-                    f"No cached Olostep web_scrape response for url={url!r}. "
-                    "Run once with live_olostep=True to populate the cache."
-                )
-            return cached
+            raise KeyError(
+                f"No cached Olostep web_scrape response for url={url!r}. "
+                "Run once with live_olostep=True to populate the cache."
+            )
 
         result = self._get_live_client().scrapes.create(
             url_to_scrape=url,
@@ -188,4 +250,9 @@ class OlostepClient:
             "cached": False,
         }
         self._write_cache(cache_key, "web_scrape", params, payload)
-        return payload
+        md, truncated = _smart_truncate_markdown(payload["markdown"], max_chars=max_chars)
+        out = dict(payload)
+        out["markdown"] = md
+        if truncated:
+            out["truncated"] = True
+        return out

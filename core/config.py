@@ -33,13 +33,19 @@ class Settings(BaseModel):
         description="When False, replay cached Olostep responses instead of calling the live API.",
     )
 
-    llm_api_key: str = Field(default="", description="API key from LLM_API_KEY.")
+    llm_api_key: str = Field(default="", repr=False, description="API key from LLM_API_KEY.")
+    llm_api_keys: list[str] = Field(
+        default_factory=list,
+        repr=False,
+        description="Optional round-robin API keys from comma-separated LLM_API_KEYS.",
+    )
     llm_base_url: str | None = Field(
         default=None,
         description="Optional OpenAI-compatible base URL (e.g. OpenRouter).",
     )
     olostep_api_key: str = Field(
         default="",
+        repr=False,
         description="API key from OLOSTEP_API_KEY for live web search/scrape tools.",
     )
 
@@ -56,14 +62,22 @@ class Settings(BaseModel):
         path = Path(self.db_path)
         return path if path.is_absolute() else PROJECT_ROOT / path
 
-    def require_api_key(self) -> str:
-        """Return the configured API key or raise a clear error if missing."""
-        key = self.llm_api_key.strip()
-        if not key:
+    def require_api_keys(self) -> list[str]:
+        """Return deduplicated non-empty API keys for round-robin rotation."""
+        keys: list[str] = []
+        for candidate in [*self.llm_api_keys, self.llm_api_key]:
+            cleaned = candidate.strip()
+            if cleaned and cleaned not in keys:
+                keys.append(cleaned)
+        if not keys:
             raise ValueError(
                 "LLM_API_KEY is missing. Copy .env.example to .env and set LLM_API_KEY."
             )
-        return key
+        return keys
+
+    def require_api_key(self) -> str:
+        """Return the primary configured API key or raise a clear error if missing."""
+        return self.require_api_keys()[0]
 
     def require_olostep_api_key(self) -> str:
         """Return the configured Olostep API key or raise a clear error if missing."""
@@ -105,9 +119,15 @@ def load_settings(
         raise ValueError(f"Expected a YAML mapping in {resolved_config}")
 
     env_model = os.getenv("MODEL_NAME", "").strip()
+    env_keys = [
+        k.strip()
+        for k in os.getenv("LLM_API_KEYS", "").split(",")
+        if k.strip()
+    ]
     merged: dict[str, Any] = {
         **raw_config,
         "llm_api_key": os.getenv("LLM_API_KEY", "").strip(),
+        "llm_api_keys": env_keys,
         "llm_base_url": os.getenv("LLM_BASE_URL", "").strip() or None,
         "olostep_api_key": os.getenv("OLOSTEP_API_KEY", "").strip(),
     }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import os
 from typing import Any, Callable
 
 import pytest
@@ -22,7 +23,7 @@ ENV_NAMES = [
 
 SEED = 42
 CONFIG_PATH = "config.yaml"
-LIVE_OLOSTEP = False
+LIVE_OLOSTEP = os.getenv("LIVE_OLOSTEP", "0").strip().lower() in {"1", "true", "yes"}
 
 _SESSION_RESULTS: list[dict[str, Any]] = []
 _SCOREBOARD_PRINTED = False
