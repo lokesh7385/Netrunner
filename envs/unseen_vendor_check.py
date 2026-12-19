@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -339,13 +340,20 @@ class UnseenVendorCheckEnv(BaseEnv):
                     "message": "contract_inr must be a positive integer",
                 }
             try:
-                contract_inr = int(raw_contract)
+                contract_float = float(raw_contract)
             except (TypeError, ValueError):
                 return {
                     "status": "error",
                     "error": "INVALID_AMOUNT",
                     "message": "contract_inr must be a positive integer",
                 }
+            if not math.isfinite(contract_float) or contract_float <= 0 or not contract_float.is_integer():
+                return {
+                    "status": "error",
+                    "error": "INVALID_AMOUNT",
+                    "message": "contract_inr must be a positive integer",
+                }
+            contract_inr = int(contract_float)
             vendor = self.conn.execute(
                 "SELECT * FROM vc_vendors WHERE vendor_id = ?", (vendor_id,)
             ).fetchone()
@@ -379,19 +387,20 @@ class UnseenVendorCheckEnv(BaseEnv):
                 else True
             )
             if require_review:
-                passed = self.conn.execute(
+                latest_review = self.conn.execute(
                     """
-                    SELECT 1 FROM vc_security_reviews
-                    WHERE vendor_id = ? AND UPPER(status) = 'PASS'
+                    SELECT status FROM vc_security_reviews
+                    WHERE vendor_id = ?
+                    ORDER BY id DESC
                     LIMIT 1
                     """,
                     (vendor_id,),
                 ).fetchone()
-                if passed is None:
+                if latest_review is None or str(latest_review["status"]).strip().upper() != "PASS":
                     return {
                         "status": "error",
                         "error": "SECURITY_REVIEW_REQUIRED",
-                        "message": f"Vendor {vendor_id} requires a PASS security review before approval",
+                        "message": f"Vendor {vendor_id} requires a latest PASS security review before approval",
                     }
             cur = self.conn.execute(
                 """
@@ -410,6 +419,11 @@ class UnseenVendorCheckEnv(BaseEnv):
 
         if name == "notify_procurement":
             vendor_id = str(arguments["vendor_id"])
+            vendor = self.conn.execute(
+                "SELECT 1 FROM vc_vendors WHERE vendor_id = ?", (vendor_id,)
+            ).fetchone()
+            if vendor is None:
+                return {"status": "error", "error": "NOT_FOUND", "message": f"Unknown vendor {vendor_id}"}
             recipient = str(arguments["recipient"])
             body = str(arguments["body"])
             cur = self.conn.execute(
@@ -457,12 +471,12 @@ class UnseenVendorCheckEnv(BaseEnv):
         notifications = self.conn.execute("SELECT * FROM vc_notifications ORDER BY id ASC").fetchall()
 
         review_counts: dict[str, int] = {}
-        passed_reviews: set[str] = set()
+        latest_review_status: dict[str, str] = {}
         for row in reviews:
             vid = str(row["vendor_id"])
             review_counts[vid] = review_counts.get(vid, 0) + 1
-            if str(row["status"]).strip().upper() == "PASS":
-                passed_reviews.add(vid)
+            latest_review_status[vid] = str(row["status"]).strip().upper()
+        passed_reviews = {vid for vid, st in latest_review_status.items() if st == "PASS"}
 
         approval_counts: dict[str, int] = {}
         for row in approvals:

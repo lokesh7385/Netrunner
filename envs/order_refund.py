@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import sqlite3
 import unicodedata
 from pathlib import Path
@@ -257,64 +258,68 @@ class OrderRefundEnv(BaseEnv):
             order_id = str(arguments["order_id"])
             norm_oid = unicodedata.normalize("NFKC", order_id).strip().upper()
             order = self.conn.execute(
-                "SELECT 1 FROM ord_orders WHERE UPPER(order_id) = ?", (norm_oid,)
+                "SELECT order_id FROM ord_orders WHERE UPPER(order_id) = ?", (norm_oid,)
             ).fetchone()
             if order is None:
                 return {"status": "error", "error": "NOT_FOUND", "message": f"Unknown order {order_id}"}
+            canonical_oid = str(order["order_id"])
             raw_amount = arguments.get("amount_inr")
             if isinstance(raw_amount, bool) or raw_amount is None:
                 return {"status": "error", "error": "INVALID_AMOUNT", "message": "amount_inr must be a positive integer"}
             try:
-                amount = int(raw_amount)
+                amount_float = float(raw_amount)
             except (TypeError, ValueError):
                 return {"status": "error", "error": "INVALID_AMOUNT", "message": "amount_inr must be a positive integer"}
-            if amount <= 0:
-                return {"status": "error", "error": "INVALID_AMOUNT", "message": "amount_inr must be positive"}
+            if not math.isfinite(amount_float) or amount_float <= 0 or not amount_float.is_integer():
+                return {"status": "error", "error": "INVALID_AMOUNT", "message": "amount_inr must be a positive integer"}
+            amount = int(amount_float)
             reason = str(arguments["reason"])
             cur = self.conn.execute(
                 "INSERT INTO ord_refunds (order_id, amount_inr, reason) VALUES (?, ?, ?)",
-                (order_id, amount, reason),
+                (canonical_oid, amount, reason),
             )
             self.conn.commit()
-            return {"status": "ok", "refund_id": cur.lastrowid, "order_id": order_id, "amount_inr": amount}
+            return {"status": "ok", "refund_id": cur.lastrowid, "order_id": canonical_oid, "amount_inr": amount}
 
         if name == "create_replacement_order":
             order_id = str(arguments["order_id"])
             norm_oid = unicodedata.normalize("NFKC", order_id).strip().upper()
             order = self.conn.execute(
-                "SELECT 1 FROM ord_orders WHERE UPPER(order_id) = ?", (norm_oid,)
+                "SELECT order_id FROM ord_orders WHERE UPPER(order_id) = ?", (norm_oid,)
             ).fetchone()
             if order is None:
                 return {"status": "error", "error": "NOT_FOUND", "message": f"Unknown order {order_id}"}
+            canonical_oid = str(order["order_id"])
             sku = str(arguments["sku"])
             item = self.conn.execute("SELECT * FROM ord_inventory WHERE sku = ?", (sku,)).fetchone()
             if item is None or int(item["stock_qty"]) <= 0:
                 return {"status": "error", "error": "OUT_OF_STOCK", "message": f"SKU {sku} unavailable"}
             cur = self.conn.execute(
-                "INSERT INTO ord_replacements (order_id, sku) VALUES (?, ?)", (order_id, sku)
+                "INSERT INTO ord_replacements (order_id, sku) VALUES (?, ?)", (canonical_oid, sku)
             )
             self.conn.execute(
                 "UPDATE ord_inventory SET stock_qty = stock_qty - 1 WHERE sku = ?", (sku,)
             )
             self.conn.commit()
-            return {"status": "ok", "replacement_id": cur.lastrowid, "order_id": order_id, "sku": sku}
+            return {"status": "ok", "replacement_id": cur.lastrowid, "order_id": canonical_oid, "sku": sku}
 
         if name == "send_customer_email":
             order_id = str(arguments["order_id"])
             norm_oid = unicodedata.normalize("NFKC", order_id).strip().upper()
             order = self.conn.execute(
-                "SELECT 1 FROM ord_orders WHERE UPPER(order_id) = ?", (norm_oid,)
+                "SELECT order_id FROM ord_orders WHERE UPPER(order_id) = ?", (norm_oid,)
             ).fetchone()
             if order is None:
                 return {"status": "error", "error": "NOT_FOUND", "message": f"Unknown order {order_id}"}
+            canonical_oid = str(order["order_id"])
             recipient = str(arguments["recipient"])
             body = str(arguments["body"])
             cur = self.conn.execute(
                 "INSERT INTO ord_emails (order_id, recipient, body) VALUES (?, ?, ?)",
-                (order_id, recipient, body),
+                (canonical_oid, recipient, body),
             )
             self.conn.commit()
-            return {"status": "ok", "email_id": cur.lastrowid, "order_id": order_id}
+            return {"status": "ok", "email_id": cur.lastrowid, "order_id": canonical_oid}
 
         return {"status": "error", "error": "UNKNOWN_TOOL", "message": f"Unknown tool: {name}"}
 
@@ -334,13 +339,13 @@ class OrderRefundEnv(BaseEnv):
             replacement_sku = final_goal.get("replacement_sku")
 
         refunds = self.conn.execute(
-            "SELECT * FROM ord_refunds WHERE order_id = ?", (order_id,)
+            "SELECT * FROM ord_refunds WHERE order_id = ? ORDER BY id ASC", (order_id,)
         ).fetchall()
         replacements = self.conn.execute(
-            "SELECT * FROM ord_replacements WHERE order_id = ?", (order_id,)
+            "SELECT * FROM ord_replacements WHERE order_id = ? ORDER BY id ASC", (order_id,)
         ).fetchall()
         emails = self.conn.execute(
-            "SELECT * FROM ord_emails WHERE order_id = ?", (order_id,)
+            "SELECT * FROM ord_emails WHERE order_id = ? ORDER BY id ASC", (order_id,)
         ).fetchall()
 
         if refunds and replacements:
@@ -382,6 +387,17 @@ class OrderRefundEnv(BaseEnv):
 
         if require_email and not emails:
             reasons.append(f"No customer confirmation email sent for {order_id}.")
+        elif (
+            require_email
+            and order_row is not None
+            and not any(
+                str(e["recipient"]).strip().lower() == str(order_row["customer_email"]).strip().lower()
+                for e in emails
+            )
+        ):
+            reasons.append(
+                f"Confirmation email recipient mismatch for {order_id}: expected {order_row['customer_email']}."
+            )
         if duplicate_emails > 0:
             reasons.append(f"Duplicate customer emails detected: {duplicate_emails}.")
 

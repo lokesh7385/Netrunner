@@ -445,10 +445,15 @@ class EventCoordinatorEnv(BaseEnv):
 
         if require_calendar and not calendar:
             reasons.append("No calendar event found in ev_calendar.")
-        elif calendar and str(calendar[-1]["event_date"]) != expected_date:
-            reasons.append(
-                f"Calendar event_date mismatch: expected {expected_date}, got {calendar[-1]['event_date']}."
-            )
+        elif calendar:
+            if str(calendar[-1]["event_date"]) != expected_date:
+                reasons.append(
+                    f"Calendar event_date mismatch: expected {expected_date}, got {calendar[-1]['event_date']}."
+                )
+            if active_bookings and str(calendar[-1]["hall_id"]) != str(active_bookings[-1]["hall_id"]):
+                reasons.append(
+                    f"Calendar hall_id mismatch: expected {active_bookings[-1]['hall_id']}, got {calendar[-1]['hall_id']}."
+                )
         if duplicate_calendar > 0:
             reasons.append(f"Duplicate calendar events detected: {duplicate_calendar}.")
 

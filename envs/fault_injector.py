@@ -43,7 +43,9 @@ ERROR_INTERNAL_500 = {
 def _normalize_for_hash(value: Any) -> Any:
     """Normalize strings, dicts, lists, and integral floats for canonical hashing."""
     if isinstance(value, str):
-        return " ".join(unicodedata.normalize("NFKC", value).casefold().strip().split())
+        cleaned = unicodedata.normalize("NFKC", value)
+        cleaned = "".join(ch for ch in cleaned if unicodedata.category(ch) != "Cf")
+        return " ".join(cleaned.casefold().strip().split())
     if isinstance(value, bool) or value is None:
         return value
     if isinstance(value, float):
@@ -238,7 +240,13 @@ class FaultInjector(BaseEnv):
             self._capture_pre_write_reads()
 
         # 4. Execute real tool against SQLite (so timeout-after-write truly commits!).
-        result = self.env.execute_tool(name, arguments or {})
+        try:
+            result = self.env.execute_tool(name, arguments or {})
+        except Exception:
+            if is_mutating and prev_stale_cache is not None and prev_stale_pending is not None:
+                self._stale_cache = prev_stale_cache
+                self._stale_pending = prev_stale_pending
+            raise
 
         is_failed = isinstance(result, dict) and (
             result.get("status") == "error" or bool(result.get("error"))

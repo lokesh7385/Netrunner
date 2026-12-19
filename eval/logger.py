@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -89,8 +90,10 @@ class TrialLogger:
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
         conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = 5000;")
+        conn.execute("PRAGMA journal_mode = WAL;")
         return conn
 
     def _init_db(self) -> None:
@@ -98,26 +101,41 @@ class TrialLogger:
         try:
             with conn:
                 conn.execute(_CREATE_TABLE_SQL)
+                cols = {
+                    row["name"]
+                    for row in conn.execute("PRAGMA table_info(trials)").fetchall()
+                }
+                if "live_olostep" not in cols:
+                    conn.execute(
+                        "ALTER TABLE trials ADD COLUMN live_olostep INTEGER NOT NULL DEFAULT 0"
+                    )
         finally:
             conn.close()
 
     def log(self, result: TrialResult) -> None:
-        """Append a trial to trials.jsonl and upsert it into trials.db."""
+        """Upsert a trial into trials.db first, then append validated JSON to trials.jsonl."""
         if result.runner not in ("baseline", "harness"):
             raise ValueError(
                 f"Invalid runner {result.runner!r}; expected 'baseline' or 'harness'."
             )
 
-        record = asdict(result)
-
-        with self.jsonl_path.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+        credits = float(result.olostep_credits_used)
+        if not math.isfinite(credits) or credits < 0.0:
+            credits = 0.0
+        latency = float(result.latency_s)
+        if not math.isfinite(latency) or latency < 0.0:
+            latency = 0.0
 
         goal_change_adapted = (
             None
             if result.goal_change_adapted is None
             else int(bool(result.goal_change_adapted))
         )
+
+        record = asdict(result)
+        record["olostep_credits_used"] = credits
+        record["latency_s"] = latency
+        serialized_line = json.dumps(record, ensure_ascii=False, allow_nan=False)
 
         conn = self._connect()
         try:
@@ -131,20 +149,23 @@ class TrialLogger:
                         result.env_name,
                         int(result.seed),
                         int(bool(result.passed)),
-                        json.dumps(result.reasons, ensure_ascii=False),
+                        json.dumps(result.reasons, ensure_ascii=False, allow_nan=False),
                         int(result.duplicate_actions),
                         int(result.tool_calls),
                         int(result.tokens_used),
-                        float(result.olostep_credits_used),
+                        credits,
                         goal_change_adapted,
-                        json.dumps(result.trace, ensure_ascii=False),
-                        json.dumps(result.fault_config, ensure_ascii=False),
+                        json.dumps(result.trace, ensure_ascii=False, allow_nan=False),
+                        json.dumps(result.fault_config, ensure_ascii=False, allow_nan=False),
                         int(bool(result.live_olostep)),
-                        float(result.latency_s),
+                        latency,
                     ),
                 )
         finally:
             conn.close()
+
+        with self.jsonl_path.open("a", encoding="utf-8") as fh:
+            fh.write(serialized_line + "\n")
 
     def load_all(
         self,
@@ -176,7 +197,14 @@ class TrialLogger:
         return [self._row_to_dict(row) for row in rows]
 
     @staticmethod
-    def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    def _safe_json_loads(raw: Any, default: Any) -> Any:
+        try:
+            return json.loads(raw)
+        except (TypeError, ValueError):
+            return default
+
+    @classmethod
+    def _row_to_dict(cls, row: sqlite3.Row) -> dict[str, Any]:
         goal_change = row["goal_change_adapted"]
         return {
             "run_id": row["run_id"],
@@ -185,14 +213,14 @@ class TrialLogger:
             "env_name": row["env_name"],
             "seed": row["seed"],
             "passed": bool(row["passed"]),
-            "reasons": json.loads(row["reasons"]),
+            "reasons": cls._safe_json_loads(row["reasons"], []),
             "duplicate_actions": row["duplicate_actions"],
             "tool_calls": row["tool_calls"],
             "tokens_used": row["tokens_used"],
             "olostep_credits_used": row["olostep_credits_used"],
             "goal_change_adapted": None if goal_change is None else bool(goal_change),
-            "trace": json.loads(row["trace"]),
-            "fault_config": json.loads(row["fault_config"]),
+            "trace": cls._safe_json_loads(row["trace"], []),
+            "fault_config": cls._safe_json_loads(row["fault_config"], {}),
             "live_olostep": bool(row["live_olostep"]),
             "latency_s": row["latency_s"],
         }

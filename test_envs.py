@@ -164,10 +164,10 @@ def test_web_research_cached_mode_and_timeout() -> None:
     assert scrape_res["status"] == "error"
     assert scrape_res["error"] == "TIMEOUT_GATEWAY_504"
 
-    # Even though web_scrape timed out, the scrape was already recorded and cached.
+    # Cached replays must NOT double-count Olostep credits (returns 0.0 on cache hit).
     credits = base_env.get_credits_consumed()
     print(f"web_research cached credits_consumed = {credits}")
-    assert credits == 3.0
+    assert credits == 0.0
 
     save_res = env.execute_tool(
         "save_shortlist_item",
@@ -186,7 +186,7 @@ def test_web_research_cached_mode_and_timeout() -> None:
     report = env.verify_state(update["goal"])
     assert report["passed"] is True
     assert report["duplicate_actions"] == 0
-    assert report["olostep_credits_used"] == 3.0
+    assert report["olostep_credits_used"] == 0.0
 
 
 def test_fault_injector_adversarial_fixes() -> None:
@@ -560,4 +560,4 @@ if __name__ == "__main__":
     test_web_research_url_bounds_and_credits_sanitization()
     test_unseen_vendor_check_env()
     test_step3_high_security_and_logic_fixes()
-    print("ALL STEP 2 ENV TESTS PASSED")
+    print("ALL STEP 2 + STEP 3 ENV TESTS PASSED")

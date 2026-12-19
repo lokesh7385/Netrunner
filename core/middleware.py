@@ -61,7 +61,7 @@ def canonical_json(payload: dict[str, Any]) -> str:
 
 def _is_ambiguous_result(result: dict[str, Any]) -> bool:
     """Return True when a tool result represents an ambiguous/timeout outcome."""
-    if result.get("status") != "error":
+    if result.get("status") != "error" and not result.get("error"):
         return False
     err = str(result.get("error", "")).upper()
     if err in AMBIGUOUS_ERROR_CODES or "TIMEOUT" in err or "UNKNOWN_OUTCOME" in err:
@@ -85,7 +85,12 @@ _RECONCILE_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
 }
 
 
-def _record_matches_key_args(record: Any, key_args: dict[str, Any]) -> bool:
+def _record_matches_key_args(
+    record: Any,
+    key_args: dict[str, Any],
+    *,
+    expected_statuses: frozenset[str] | None = None,
+) -> bool:
     """Return True only on exact typed field match with non-negative record status."""
     if not key_args or not isinstance(record, dict):
         return False
@@ -101,7 +106,10 @@ def _record_matches_key_args(record: Any, key_args: dict[str, Any]) -> bool:
     norm_record = {str(k): _normalize_value(v) for k, v in record.items()}
     if "status" in norm_record:
         status_val = str(norm_record["status"]).strip().lower()
-        if status_val in {"error", "failed", "failure", "rejected", "cancelled", "canceled", "pending", "unknown"}:
+        if expected_statuses is not None:
+            if status_val not in expected_statuses:
+                return False
+        elif status_val in {"error", "failed", "failure", "rejected", "cancelled", "canceled", "pending", "unknown"}:
             return False
 
     for k, val in non_empty_args.items():
@@ -137,6 +145,7 @@ def _extract_candidate_records(read_result: Any) -> list[dict[str, Any]]:
 _DEFAULT_RECONCILIATION_SOURCES: dict[str, list[tuple[str, str]]] = {
     # event_coordinator
     "book_hall": [("get_booking_status", "bookings")],
+    "cancel_booking": [("get_booking_status", "bookings")],
     "add_calendar_event": [("get_calendar", "events")],
     "invite_speaker": [("list_speakers", "invites"), ("check_speaker_invites", "invites")],
     # order_refund
@@ -203,6 +212,11 @@ _KNOWN_READ_TOOLS: frozenset[str] = frozenset(
 )
 
 
+_EXPECTED_RECONCILE_STATUSES: dict[str, frozenset[str]] = {
+    "cancel_booking": frozenset({"cancelled", "canceled"}),
+}
+
+
 def _extract_scoped_candidates(
     read_tool_name: str,
     read_result: dict[str, Any],
@@ -242,6 +256,14 @@ class ToolMiddleware:
         self.retry_limit = int(retry_limit)
         self.allowed_tools = set(allowed_tools) if allowed_tools is not None else None
         self._pending_args: dict[str, dict[str, Any]] = {}
+        try:
+            cols = {
+                row["name"]
+                for row in self.conn.execute("PRAGMA table_info(idempotency_keys)").fetchall()
+            }
+            self._has_args_json = "args_json" in cols
+        except Exception:
+            self._has_args_json = False
 
     def make_idempotency_key(
         self,
@@ -282,27 +304,53 @@ class ToolMiddleware:
         args_hash: str,
         status: str,
         response: dict[str, Any] | None = None,
+        args_dict: dict[str, Any] | None = None,
     ) -> None:
         response_json = json.dumps(response, ensure_ascii=False) if response is not None else None
-        self.conn.execute(
-            """
-            INSERT INTO idempotency_keys
-                (idempotency_key, run_id, tool_name, args_hash, status, response_json, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
-            ON CONFLICT(idempotency_key) DO UPDATE SET
-                status = excluded.status,
-                response_json = COALESCE(excluded.response_json, idempotency_keys.response_json),
-                updated_at = datetime('now')
-            """,
-            (idempotency_key, self.run_id, tool_name, args_hash, status, response_json),
-        )
+        if self._has_args_json:
+            args_json = (
+                json.dumps(args_dict, ensure_ascii=False)
+                if args_dict is not None
+                else None
+            )
+            self.conn.execute(
+                """
+                INSERT INTO idempotency_keys
+                    (idempotency_key, run_id, tool_name, args_hash, args_json, status, response_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
+                ON CONFLICT(idempotency_key) DO UPDATE SET
+                    args_json = COALESCE(excluded.args_json, idempotency_keys.args_json),
+                    status = excluded.status,
+                    response_json = COALESCE(excluded.response_json, idempotency_keys.response_json),
+                    updated_at = datetime('now')
+                """,
+                (idempotency_key, self.run_id, tool_name, args_hash, args_json, status, response_json),
+            )
+        else:
+            self.conn.execute(
+                """
+                INSERT INTO idempotency_keys
+                    (idempotency_key, run_id, tool_name, args_hash, status, response_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
+                ON CONFLICT(idempotency_key) DO UPDATE SET
+                    status = excluded.status,
+                    response_json = COALESCE(excluded.response_json, idempotency_keys.response_json),
+                    updated_at = datetime('now')
+                """,
+                (idempotency_key, self.run_id, tool_name, args_hash, status, response_json),
+            )
         self.conn.commit()
 
     def get_unresolved_keys(self) -> list[dict[str, Any]]:
         """Return all ``UNKNOWN_OUTCOME`` idempotency records for this run."""
+        select_cols = (
+            "idempotency_key, tool_name, args_hash, args_json, status, updated_at"
+            if self._has_args_json
+            else "idempotency_key, tool_name, args_hash, status, updated_at"
+        )
         rows = self.conn.execute(
-            """
-            SELECT idempotency_key, tool_name, args_hash, status, updated_at
+            f"""
+            SELECT {select_cols}
             FROM idempotency_keys
             WHERE run_id = ? AND status = ?
             ORDER BY updated_at ASC
@@ -312,13 +360,24 @@ class ToolMiddleware:
         results: list[dict[str, Any]] = []
         for row in rows:
             key = row["idempotency_key"]
+            mem_args = self._pending_args.get(key)
+            if mem_args is not None:
+                args = dict(mem_args)
+            elif self._has_args_json and row["args_json"]:
+                try:
+                    loaded = json.loads(row["args_json"])
+                    args = loaded if isinstance(loaded, dict) else {}
+                except (TypeError, ValueError):
+                    args = {}
+            else:
+                args = {}
             results.append(
                 {
                     "idempotency_key": key,
                     "tool_name": row["tool_name"],
                     "args_hash": row["args_hash"],
                     "status": row["status"],
-                    "arguments": dict(self._pending_args.get(key, {})),
+                    "arguments": args,
                 }
             )
         return results
@@ -382,8 +441,11 @@ class ToolMiddleware:
             )
             if not candidates:
                 continue
+            expected_statuses = _EXPECTED_RECONCILE_STATUSES.get(entry["tool_name"])
             for rec in candidates:
-                if _record_matches_key_args(rec, key_args):
+                if _record_matches_key_args(
+                    rec, key_args, expected_statuses=expected_statuses
+                ):
                     evidence = {
                         "status": "ok",
                         "reconciled": True,
@@ -409,13 +471,15 @@ class ToolMiddleware:
         arguments: dict[str, Any],
         read_fn: Callable[[str, dict[str, Any]], dict[str, Any]],
         idempotency_fields: list[str] | None = None,
+        read_tool_name: str | None = None,
     ) -> dict[str, Any]:
         """Run a caller-supplied read-only reconciliation hook for an ambiguous call."""
         key, _ = self.make_idempotency_key(
             tool_name, arguments, idempotency_fields=idempotency_fields
         )
-        read_result = read_fn(tool_name, arguments)
-        reconciled = self.reconcile_from_read(tool_name, read_result)
+        target_read_tool = read_tool_name or tool_name
+        read_result = read_fn(target_read_tool, arguments)
+        reconciled = self.reconcile_from_read(target_read_tool, read_result)
         return {
             "idempotency_key": key,
             "reconciled": len(reconciled) > 0,
@@ -485,15 +549,15 @@ class ToolMiddleware:
                 cached["skipped_duplicate"] = True
                 cached["idempotency_key"] = key
                 return cached
-            if status == STATUS_UNKNOWN_OUTCOME:
+            if status in {STATUS_UNKNOWN_OUTCOME, STATUS_IN_FLIGHT}:
                 return {
                     "status": "error",
                     "error": "RECONCILE_REQUIRED",
-                    "outcome": STATUS_UNKNOWN_OUTCOME,
+                    "outcome": status,
                     "blocked_blind_retry": True,
                     "idempotency_key": key,
                     "message": (
-                        f"Previous attempt for {tool_name} had UNKNOWN_OUTCOME. "
+                        f"Previous attempt for {tool_name} has status {status}. "
                         "Blind retry blocked — call a read-only reconciliation tool first."
                     ),
                 }
@@ -503,8 +567,9 @@ class ToolMiddleware:
             key_args = {f: arguments[f] for f in idempotency_fields if f in arguments}
         else:
             key_args = dict(arguments)
-        self._pending_args[key] = key_args or dict(arguments)
-        self._set_status(key, tool_name, args_hash, STATUS_IN_FLIGHT)
+        stored_args = key_args or dict(arguments)
+        self._pending_args[key] = stored_args
+        self._set_status(key, tool_name, args_hash, STATUS_IN_FLIGHT, args_dict=stored_args)
 
         try:
             result = call_fn(tool_name, arguments)
@@ -547,7 +612,7 @@ class ToolMiddleware:
             out["idempotency_key"] = key
             return out
 
-        if result.get("status") == "error":
+        if result.get("status") == "error" or bool(result.get("error")):
             # Never mark INTERNAL_500, OUT_OF_STOCK, NOT_FOUND, etc. as COMMITTED.
             self._set_status(key, tool_name, args_hash, STATUS_FAILED, response=result)
             self._pending_args.pop(key, None)

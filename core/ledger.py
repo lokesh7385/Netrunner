@@ -9,6 +9,13 @@ from typing import Any
 VALID_ENTRY_TYPES = frozenset({"goal", "constraint", "fact", "subtask", "decision"})
 
 
+def _sanitize_ledger_line(value: Any, limit: int = 240) -> str:
+    """Flatten untrusted values into a single line so they cannot break ledger delimiters."""
+    text = " ".join(str(value).replace("\r", " ").replace("\n", " ").split())
+    text = text.replace("===", "≡")
+    return text[:limit]
+
+
 class Ledger:
     """Task-agnostic store for pinned goals, constraints, progress, and ambiguities.
 
@@ -34,6 +41,7 @@ class Ledger:
         value: Any,
         pinned: bool = True,
         version: int | None = None,
+        commit: bool = True,
     ) -> None:
         if entry_type not in VALID_ENTRY_TYPES:
             raise ValueError(
@@ -61,7 +69,8 @@ class Ledger:
                 ver,
             ),
         )
-        self.conn.commit()
+        if commit:
+            self.conn.commit()
 
     def pin(self, key: str, entry_type: str, value: Any) -> None:
         """Pin or update an arbitrary ledger entry for this run."""
@@ -95,8 +104,11 @@ class Ledger:
         else:
             raise TypeError(f"Unsupported goal_event type: {type(goal_event).__name__}")
 
-        incoming_goal = event_dict.get("goal") or event_dict.get("updated_goal")
-        if not isinstance(incoming_goal, dict):
+        if isinstance(event_dict.get("goal"), dict):
+            incoming_goal = event_dict["goal"]
+        elif isinstance(event_dict.get("updated_goal"), dict):
+            incoming_goal = event_dict["updated_goal"]
+        else:
             incoming_goal = {
                 k: v
                 for k, v in event_dict.items()
@@ -129,22 +141,32 @@ class Ledger:
             merged_constraints["latest_update"] = str(note)
 
         merged_goal = dict(self.current_goal)
+        if "task" not in incoming_goal and note:
+            merged_goal.pop("task", None)
         merged_goal.update(incoming_goal)
         merged_goal["goal_version"] = next_version
+
+        # Validate JSON serialization & write atomically BEFORE mutating self.*.
+        update_payload = {"version": next_version, "note": note or "", "patch": incoming_goal}
+        for candidate in (merged_goal, next_version, merged_constraints, update_payload):
+            json.dumps(candidate, sort_keys=True, ensure_ascii=False)
+
+        with self.conn:
+            self._upsert("goal", "goal", merged_goal, version=next_version, commit=False)
+            self._upsert("goal_version", "goal", next_version, version=next_version, commit=False)
+            self._upsert("constraints", "constraint", merged_constraints, version=next_version, commit=False)
+            self._upsert(
+                f"goal_update_v{next_version}",
+                "decision",
+                update_payload,
+                version=next_version,
+                commit=False,
+            )
 
         self.goal_version = next_version
         self.goal_updates_received += 1
         self.current_goal = merged_goal
         self.constraints = merged_constraints
-
-        self._upsert("goal", "goal", self.current_goal)
-        self._upsert("goal_version", "goal", self.goal_version)
-        self._upsert("constraints", "constraint", self.constraints)
-        self._upsert(
-            f"goal_update_v{self.goal_version}",
-            "decision",
-            {"version": self.goal_version, "note": note or "", "patch": incoming_goal},
-        )
         return dict(self.current_goal)
 
     def record_completed_step(
@@ -238,7 +260,8 @@ class Ledger:
             lines.append("completed_steps:")
             for item in recent:
                 lines.append(
-                    f"  - [step {item['step']}] {item['tool']}: {item['summary']}"
+                    f"  - [step {item['step']}] {_sanitize_ledger_line(item['tool'], 64)}: "
+                    f"{_sanitize_ledger_line(item['summary'], 200)}"
                 )
         else:
             lines.append("completed_steps: (none yet)")
@@ -246,14 +269,15 @@ class Ledger:
         if self.pending_steps:
             lines.append("pending_steps:")
             for step_desc in self.pending_steps:
-                lines.append(f"  - {step_desc}")
+                lines.append(f"  - {_sanitize_ledger_line(step_desc, 200)}")
 
         if self.ambiguities:
             lines.append("unresolved_ambiguities (MUST reconcile with read-only tools before retrying):")
             for key, info in self.ambiguities.items():
                 lines.append(
-                    f"  - {info['tool']} args={json.dumps(info['arguments'], sort_keys=True)} "
-                    f"key={key} reason={info['reason']}"
+                    f"  - {_sanitize_ledger_line(info['tool'], 64)} "
+                    f"args={json.dumps(info['arguments'], sort_keys=True, ensure_ascii=False)} "
+                    f"key={_sanitize_ledger_line(key, 160)} reason={_sanitize_ledger_line(info['reason'], 160)}"
                 )
 
         lines.append(

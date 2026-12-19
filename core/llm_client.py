@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-import os
+import math
 import threading
 import time
 from typing import Any
@@ -16,22 +16,15 @@ from core.config import Settings
 _TRANSIENT_BACKOFF_SECONDS = (1.0, 2.0, 4.0)
 _RATE_LIMIT_BACKOFF_SECONDS = (15.0, 30.0, 60.0, 60.0)
 _DEFAULT_PACE_SECONDS = 2.0
+_MAX_RETRY_AFTER_SECONDS = 60.0
 _NO_THINKING_EXTRA_BODY = {"chat_template_kwargs": {"enable_thinking": False}}
 _KEY_LOCK = threading.Lock()
 _SHARED_KEY_INDEX = 0
 
 
 def _parse_api_keys(settings: Settings) -> list[str]:
-    """Parse one or more API keys from ``LLM_API_KEYS`` or ``settings.llm_api_key``."""
-    raw = os.getenv("LLM_API_KEYS", "").strip() or settings.llm_api_key
-    keys: list[str] = []
-    for part in raw.split(","):
-        key = part.strip()
-        if key and key not in keys:
-            keys.append(key)
-    if not keys:
-        keys.append(settings.require_api_key())
-    return keys
+    """Return deduplicated API keys from ``settings`` (supports ``LLM_API_KEYS`` + ``LLM_API_KEY``)."""
+    return settings.require_api_keys()
 
 
 def _is_rate_limit_error(exc: BaseException) -> bool:
@@ -55,18 +48,27 @@ def _retry_after_seconds(exc: BaseException) -> float | None:
         return None
     try:
         delay = float(raw)
-        return delay if delay >= 0 else None
+        if not math.isfinite(delay) or delay < 0:
+            return None
+        return min(delay, _MAX_RETRY_AFTER_SECONDS)
     except (TypeError, ValueError):
         return None
 
 
+def _is_auth_error(exc: BaseException) -> bool:
+    """Return True for HTTP 401/403 authentication errors eligible for key failover."""
+    return getattr(exc, "status_code", None) in (401, 403)
+
+
 def _is_transient_llm_error(exc: BaseException) -> bool:
-    """Return True for transient HTTP 503/429/rate-limit/timeout/connection errors."""
+    """Return True for transient HTTP 500/502/503/504/429/timeout/connection errors."""
     if isinstance(exc, (APITimeoutError, APIConnectionError)):
         return True
     status_code = getattr(exc, "status_code", None)
-    if status_code in (429, 503):
+    if status_code in (429, 500, 502, 503, 504):
         return True
+    if status_code in (400, 401, 403, 404, 422):
+        return False
     name = type(exc).__name__.lower()
     text = str(exc).lower()
     return (
@@ -75,7 +77,10 @@ def _is_transient_llm_error(exc: BaseException) -> bool:
         or "timeout" in name
         or "connection" in name
         or "error code: 429" in text
+        or "error code: 500" in text
+        or "error code: 502" in text
         or "error code: 503" in text
+        or "error code: 504" in text
         or "service unavailable" in text
     )
 
@@ -124,7 +129,7 @@ def _parse_tool_arguments(raw_arguments: str) -> dict[str, Any]:
         return {"_raw_arguments": raw_arguments, "_parse_error": str(exc)}
     if isinstance(parsed, dict):
         return parsed
-    return {"_value": parsed}
+    return {"_raw_arguments": raw_arguments, "_parse_error": "Expected JSON object"}
 
 
 def _extract_usage(usage_obj: Any) -> TokenUsage:
@@ -133,9 +138,12 @@ def _extract_usage(usage_obj: Any) -> TokenUsage:
         return TokenUsage()
     prompt_tokens = int(getattr(usage_obj, "prompt_tokens", 0) or 0)
     completion_tokens = int(getattr(usage_obj, "completion_tokens", 0) or 0)
-    total_tokens = int(
-        getattr(usage_obj, "total_tokens", prompt_tokens + completion_tokens) or 0
-    )
+    raw_total = getattr(usage_obj, "total_tokens", None)
+    computed = prompt_tokens + completion_tokens
+    if raw_total is None:
+        total_tokens = computed
+    else:
+        total_tokens = int(raw_total or 0) or computed
     return TokenUsage(
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
@@ -197,6 +205,7 @@ class LLMClient:
         """Execute a raw chat completion with key rotation, per-key pacing, and 429 handling."""
         rate_limit_attempt = 0
         rate_limit_rotations = 0
+        auth_rotations = 0
         transient_attempt = 0
         while True:
             kwargs = dict(request_kwargs)
@@ -215,6 +224,11 @@ class LLMClient:
                     self._disable_thinking_supported = False
                     kwargs.pop("extra_body", None)
                     continue
+                if _is_auth_error(exc):
+                    if len(self._clients) > 1 and auth_rotations < len(self._clients) - 1:
+                        auth_rotations += 1
+                        continue
+                    raise
                 if _is_rate_limit_error(exc):
                     if (
                         len(self._clients) > 1
@@ -255,7 +269,10 @@ class LLMClient:
             request_kwargs["tool_choice"] = tool_choice
 
         raw_response = self.create_completion(**request_kwargs)
-        choice = raw_response.choices[0]
+        choices = getattr(raw_response, "choices", None) or []
+        if not choices:
+            raise RuntimeError("LLM provider returned empty choices.")
+        choice = choices[0]
         message = choice.message
 
         parsed_calls: list[ParsedToolCall] = []

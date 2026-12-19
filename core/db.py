@@ -11,6 +11,7 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     run_id TEXT NOT NULL,
     tool_name TEXT NOT NULL,
     args_hash TEXT NOT NULL,
+    args_json TEXT,
     status TEXT NOT NULL,
     response_json TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now')),
@@ -61,9 +62,10 @@ def get_connection(db_path: str | Path) -> sqlite3.Connection:
         path.parent.mkdir(parents=True, exist_ok=True)
         target = str(path)
 
-    conn = sqlite3.connect(target)
+    conn = sqlite3.connect(target, timeout=5.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA busy_timeout = 5000;")
     if target != ":memory:":
         conn.execute("PRAGMA journal_mode = WAL;")
     return conn
@@ -73,5 +75,11 @@ def init_db(db_path: str | Path) -> sqlite3.Connection:
     """Initialize required harness tables and return an open SQLite connection."""
     conn = get_connection(db_path)
     conn.executescript(SCHEMA_SQL)
+    cols = {
+        row["name"]
+        for row in conn.execute("PRAGMA table_info(idempotency_keys)").fetchall()
+    }
+    if "args_json" not in cols:
+        conn.execute("ALTER TABLE idempotency_keys ADD COLUMN args_json TEXT")
     conn.commit()
     return conn

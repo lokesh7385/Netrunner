@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -46,12 +47,25 @@ _SCRAPE_KEYWORDS = (
 )
 
 
+def _sanitize_credits(value: Any) -> float:
+    """Coerce credits to a finite non-negative float."""
+    try:
+        num = float(value or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(num) or num < 0.0:
+        return 0.0
+    return num
+
+
 def _smart_truncate_markdown(
     markdown: str, max_chars: int = 4500, head_chars: int = 1500
 ) -> tuple[str, bool]:
     """Return first ``head_chars`` plus keyword-matching lines up to ``max_chars``."""
     text = markdown or ""
-    if not max_chars or len(text) <= max_chars:
+    if max_chars <= 0:
+        return "", bool(text)
+    if len(text) <= max_chars:
         return text, False
 
     head = text[:head_chars]
@@ -72,7 +86,7 @@ def _smart_truncate_markdown(
         seen.add(line)
         clipped = line[:300]
         if len(clipped) + 1 > budget:
-            break
+            continue
         matched_lines.append(clipped)
         budget -= len(clipped) + 1
         if budget <= 0:
@@ -154,7 +168,18 @@ class OlostepClient:
         ).fetchone()
         if row is None:
             return None
-        payload = json.loads(row["response_json"])
+        try:
+            payload = json.loads(row["response_json"])
+        except (TypeError, ValueError):
+            self._conn.execute("DELETE FROM olostep_cache WHERE cache_key = ?", (cache_key,))
+            self._conn.commit()
+            return None
+        if not isinstance(payload, dict):
+            self._conn.execute("DELETE FROM olostep_cache WHERE cache_key = ?", (cache_key,))
+            self._conn.commit()
+            return None
+        payload["cached_credits_consumed"] = _sanitize_credits(payload.get("credits_consumed", 0.0))
+        payload["credits_consumed"] = 0.0
         payload["cached"] = True
         return payload
 
@@ -165,7 +190,9 @@ class OlostepClient:
         params: dict[str, Any],
         payload: dict[str, Any],
     ) -> None:
-        credits = float(payload.get("credits_consumed") or 0.0)
+        credits = _sanitize_credits(payload.get("credits_consumed", 0.0))
+        safe_payload = dict(payload)
+        safe_payload["credits_consumed"] = credits
         self._conn.execute(
             """
             INSERT INTO olostep_cache (cache_key, operation, request_json, response_json, credits_consumed)
@@ -179,8 +206,8 @@ class OlostepClient:
             (
                 cache_key,
                 operation,
-                json.dumps(params, sort_keys=True),
-                json.dumps(payload),
+                json.dumps(params, sort_keys=True, allow_nan=False),
+                json.dumps(safe_payload, allow_nan=False),
                 credits,
             ),
         )
@@ -205,7 +232,7 @@ class OlostepClient:
         payload = {
             "query": query,
             "links": _normalize_links(getattr(result, "links", None)),
-            "credits_consumed": float(getattr(result, "credits_consumed", 0.0) or 0.0),
+            "credits_consumed": _sanitize_credits(getattr(result, "credits_consumed", 0.0)),
             "cached": False,
         }
         self._write_cache(cache_key, "web_search", params, payload)
@@ -246,7 +273,7 @@ class OlostepClient:
         payload = {
             "url": url,
             "markdown": markdown or "",
-            "credits_consumed": float(getattr(result, "credits_consumed", 0.0) or 0.0),
+            "credits_consumed": _sanitize_credits(getattr(result, "credits_consumed", 0.0)),
             "cached": False,
         }
         self._write_cache(cache_key, "web_scrape", params, payload)

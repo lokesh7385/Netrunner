@@ -15,4 +15,5 @@ __pycache__/
 *.db-shm
 *.db-wal
 *.jsonl
+eval/logs/
 eval/traces/

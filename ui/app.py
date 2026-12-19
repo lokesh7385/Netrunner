@@ -6,6 +6,7 @@ import html
 import importlib
 import inspect
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any, Callable
@@ -268,6 +269,32 @@ def _invoke_harness(
     return fn(**kwargs)
 
 
+def _safe_int(value: Any, default: int = 0) -> int:
+    """Safely convert numeric values to int, rejecting booleans, NaN, and Infinity."""
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(num):
+        return default
+    return int(num)
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    """Safely convert numeric values to float, rejecting booleans, NaN, and Infinity."""
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(num):
+        return default
+    return num
+
+
 def _format_goal_change(value: bool | None) -> str:
     """Format goal_change_adapted for display."""
     if value is None:
@@ -291,15 +318,15 @@ def _aggregate_runner(
     total = len(rows)
     passed_count = sum(1 for r in rows if r.get("passed"))
     completion_pct = 100.0 * passed_count / total
-    duplicates = sum(int(r.get("duplicate_actions", 0) or 0) for r in rows)
+    duplicates = sum(_safe_int(r.get("duplicate_actions", 0)) for r in rows)
     gc_rows = [r for r in rows if r.get("goal_change_adapted") is not None]
     gc_pct = (
         100.0 * sum(1 for r in gc_rows if bool(r.get("goal_change_adapted"))) / len(gc_rows)
         if gc_rows
         else None
     )
-    tokens = sum(int(r.get("tokens_used", 0) or 0) for r in rows)
-    credits = sum(float(r.get("olostep_credits_used", 0.0) or 0.0) for r in rows)
+    tokens = sum(_safe_int(r.get("tokens_used", 0)) for r in rows)
+    credits = sum(_safe_float(r.get("olostep_credits_used", 0.0)) for r in rows)
     return {
         "count": total,
         "passed_count": passed_count,
@@ -338,7 +365,14 @@ def _render_top_scoreboard() -> None:
     base = _aggregate_runner(latest, "baseline")
     harn = _aggregate_runner(latest, "harness")
     primary = harn or base
-    assert primary is not None
+    if primary is None:
+        all_envs = tuple(sorted({env for (_, env) in latest.keys()}))
+        base = _aggregate_runner(latest, "baseline", env_names=all_envs)
+        harn = _aggregate_runner(latest, "harness", env_names=all_envs)
+        primary = harn or base
+    if primary is None:
+        st.info("No recognized baseline or harness runs found in `eval/logs/trials.jsonl` yet.")
+        return
 
     c1, c2, c3, c4 = st.columns(4)
 
@@ -419,14 +453,17 @@ def _render_top_scoreboard() -> None:
             {
                 "Task": label,
                 "Baseline": ("PASS" if b.get("passed") else "FAIL") if b else "—",
-                "Base Dups": b.get("duplicate_actions", 0) if b else "—",
+                "Base Dups": str(_safe_int(b.get("duplicate_actions", 0))) if b else "—",
                 "Base GC": _format_goal_change(b.get("goal_change_adapted")) if b else "—",
                 "Harness": ("PASS" if h.get("passed") else "FAIL") if h else "—",
-                "Harness Dups": h.get("duplicate_actions", 0) if h else "—",
+                "Harness Dups": str(_safe_int(h.get("duplicate_actions", 0))) if h else "—",
                 "Harness GC": _format_goal_change(h.get("goal_change_adapted")) if h else "—",
                 "Credits (B/H)": (
-                    f"{float(b.get('olostep_credits_used', 0.0) if b else 0.0):.2f} / "
-                    f"{float(h.get('olostep_credits_used', 0.0) if h else 0.0):.2f}"
+                    f"{_safe_float(b.get('olostep_credits_used', 0.0)):.2f}" if b else "—"
+                )
+                + " / "
+                + (
+                    f"{_safe_float(h.get('olostep_credits_used', 0.0)):.2f}" if h else "—"
                 ),
             }
         )
@@ -450,16 +487,20 @@ def _classify_tool_event(event: dict[str, Any]) -> tuple[str, str]:
     err_upper = str(err or "").upper()
     skipped_dup = bool(event.get("skipped_duplicate", False))
 
-    if skipped_dup:
+    if isinstance(result, dict) and result.get("reconciled"):
         return "🔄 RECONCILED", "reconciled"
-    if err_upper in {"TIMEOUT_GATEWAY_504", "INTERNAL_500", "RECONCILE_REQUIRED"} or (
+    if skipped_dup:
+        return "⏭️ SKIPPED DUP", "reconciled"
+    if err_upper == "RECONCILE_REQUIRED" or (
+        isinstance(result, dict) and result.get("blocked_blind_retry")
+    ):
+        return "🛡️ BLOCKED RETRY", "fault"
+    if err_upper in {"TIMEOUT_GATEWAY_504", "INTERNAL_500"} or (
         isinstance(result, dict) and result.get("reconcile_required")
     ):
         return "⚠️ FAULT", "fault"
     if err:
         return "❌ ERROR", "fail"
-    if isinstance(result, dict) and result.get("reconciled"):
-        return "🔄 RECONCILED", "reconciled"
     return "OK", "pass"
 
 
@@ -467,7 +508,7 @@ def _render_trace(record: dict[str, Any]) -> None:
     """Render Soft UI verdict banner and scannable step timeline for one runner."""
     passed = bool(record.get("passed", False))
     verdict_pill = _pill("PASS" if passed else "FAIL", "pass" if passed else "fail")
-    dups = int(record.get("duplicate_actions", 0) or 0)
+    dups = _safe_int(record.get("duplicate_actions", 0))
     dup_pill = _pill(
         f"{dups} DUPLICATE{'S' if dups != 1 else ''}",
         "pass" if dups == 0 else "fail",
@@ -480,10 +521,10 @@ def _render_trace(record: dict[str, Any]) -> None:
     )
 
     run_id = html.escape(str(record.get("run_id", "—")))
-    tokens = int(record.get("tokens_used", 0) or 0)
-    calls = int(record.get("tool_calls", 0) or 0)
-    latency = record.get("latency_s", 0.0)
-    credits = float(record.get("olostep_credits_used", 0.0) or 0.0)
+    tokens = _safe_int(record.get("tokens_used", 0))
+    calls = _safe_int(record.get("tool_calls", 0))
+    latency = _safe_float(record.get("latency_s", 0.0))
+    credits = _safe_float(record.get("olostep_credits_used", 0.0))
 
     st.markdown(
         f'<div class="verdict-card">'
@@ -493,7 +534,7 @@ def _render_trace(record: dict[str, Any]) -> None:
         f'Calls: <b>{calls}</b> · '
         f'Tokens: <b>{tokens:,}</b> · '
         f'Credits: <b>{credits:.2f}</b> · '
-        f'Latency: <b>{latency}s</b>'
+        f'Latency: <b>{latency:.1f}s</b>'
         f'</div></div>',
         unsafe_allow_html=True,
     )
@@ -511,34 +552,36 @@ def _render_trace(record: dict[str, Any]) -> None:
 
     for idx, event in enumerate(trace, start=1):
         event_type = event.get("type") or event.get("event") or "step"
-        step_num = event.get("step", idx)
+        step_num_raw = event.get("step", idx)
+        step_num_html = html.escape(str(step_num_raw))
 
         if event_type in {"goal_change", "goal_update"}:
             version = event.get("goal_version")
-            ver_suffix = f" v{version}" if version is not None else ""
+            ver_suffix = f" v{html.escape(str(version))}" if version is not None else ""
             msg = html.escape(str(event.get("message") or "Environment goal updated."))
             st.markdown(
                 f'<div class="step-row">'
                 f'{_pill("🎯 GOAL UPDATE" + ver_suffix, "fault")}'
-                f'<b>Step {step_num}</b> — {msg}</div>',
+                f'<b>Step {step_num_html}</b> — {msg}</div>',
                 unsafe_allow_html=True,
             )
             if event.get("updated_goal"):
-                with st.expander(f"Step {step_num} · Updated goal JSON", expanded=False):
+                with st.expander(f"Step {step_num_raw} · Updated goal JSON", expanded=False):
                     st.json(event["updated_goal"])
             continue
 
         if event_type == "verify_before_done":
             v_passed = bool(event.get("passed", False))
-            v_pill = _pill("✅ VERIFY GATE", "pass" if v_passed else "fault")
+            v_label = "✅ VERIFY GATE" if v_passed else "⛔ VERIFY GATE"
+            v_pill = _pill(v_label, "pass" if v_passed else "fault")
             v_status = "passed" if v_passed else "blocked exit"
             st.markdown(
-                f'<div class="step-row">{v_pill}<b>Step {step_num}</b> — Verify-Before-Done {v_status}</div>',
+                f'<div class="step-row">{v_pill}<b>Step {step_num_html}</b> — Verify-Before-Done {v_status}</div>',
                 unsafe_allow_html=True,
             )
             details = event.get("reasons") or []
             if details or event.get("content"):
-                with st.expander(f"Step {step_num} · Verify gate details", expanded=False):
+                with st.expander(f"Step {step_num_raw} · Verify gate details", expanded=False):
                     for r in details:
                         st.write(f"- {r}")
                     if event.get("content"):
@@ -550,7 +593,7 @@ def _render_trace(record: dict[str, Any]) -> None:
             if content:
                 preview = html.escape(content[:140] + ("…" if len(content) > 140 else ""))
                 st.markdown(
-                    f'<div class="step-row">{_pill("FINAL", "neutral")}<b>Step {step_num}</b> — {preview}</div>',
+                    f'<div class="step-row">{_pill("FINAL", "neutral")}<b>Step {step_num_html}</b> — {preview}</div>',
                     unsafe_allow_html=True,
                 )
             continue
@@ -566,20 +609,20 @@ def _render_trace(record: dict[str, Any]) -> None:
             err = result.get("error") or result.get("message")
         suffix = f" — <code>{html.escape(str(err))}</code>" if err else ""
         latency_ms = event.get("latency_ms")
-        lat_txt = f" · {latency_ms} ms" if latency_ms is not None else ""
+        lat_txt = f" · {html.escape(str(latency_ms))} ms" if latency_ms is not None else ""
 
         st.markdown(
             f'<div class="step-row">'
             f'{_pill(badge_label, pill_kind)}'
-            f'<b>Step {step_num}</b> · <code>{html.escape(tool_name)}</code>{suffix}'
-            f'<span style="color:#64748B;font-size:0.8rem;">{lat_txt}</span></div>',
+            f'<b>Step {step_num_html}</b> · <code>{html.escape(tool_name)}</code>{suffix}'
+            f'<span style="color:#475569;font-size:0.8rem;">{lat_txt}</span></div>',
             unsafe_allow_html=True,
         )
 
         args = event.get("arguments")
         has_payload = bool(args) or result is not None
         if has_payload:
-            with st.expander(f"Step {step_num} · {tool_name} details", expanded=False):
+            with st.expander(f"Step {step_num_raw} · {tool_name} details", expanded=False):
                 if args:
                     st.markdown("**Arguments**")
                     st.json(args)
@@ -655,39 +698,42 @@ def _render_history() -> None:
             return (sum(1 for r in rows if r.get("passed")) / len(rows) * 100.0) if rows else 0.0
 
         def _avg_dups(rows: list[dict[str, Any]]) -> float:
-            return (sum(int(r.get("duplicate_actions", 0) or 0) for r in rows) / len(rows)) if rows else 0.0
+            return (sum(_safe_int(r.get("duplicate_actions", 0)) for r in rows) / len(rows)) if rows else 0.0
 
-        chart_l, chart_r = st.columns(2)
-        with chart_l:
-            _render_labeled_bar_chart(
-                "Pass Rate (%) — Baseline vs. Harness",
-                _rate(base_rows),
-                _rate(harn_rows),
-                colors=("#94A3B8", "#7B68EE"),
-                y_domain=(0, 100),
-                fmt=".1f",
-            )
-        with chart_r:
-            _render_labeled_bar_chart(
-                "Avg Duplicate Actions — Lower is Better",
-                _avg_dups(base_rows),
-                _avg_dups(harn_rows),
-                colors=("#E11D48", "#059669"),
-                y_domain=None,
-                fmt=".2f",
-            )
+        if base_rows and harn_rows:
+            chart_l, chart_r = st.columns(2)
+            with chart_l:
+                _render_labeled_bar_chart(
+                    "Pass Rate (%) — Baseline vs. Harness",
+                    _rate(base_rows),
+                    _rate(harn_rows),
+                    colors=("#94A3B8", "#7B68EE"),
+                    y_domain=(0, 100),
+                    fmt=".1f",
+                )
+            with chart_r:
+                _render_labeled_bar_chart(
+                    "Avg Duplicate Actions — Lower is Better",
+                    _avg_dups(base_rows),
+                    _avg_dups(harn_rows),
+                    colors=("#E11D48", "#059669"),
+                    y_domain=None,
+                    fmt=".2f",
+                )
+        else:
+            st.caption("Run both Baseline and Harness to populate the comparison bar charts.")
 
         table_rows = [
             {
                 "Runner": str(t.get("runner", "")).capitalize(),
                 "Task": ENV_DISPLAY_NAMES.get(str(t.get("env_name", "")), str(t.get("env_name", "")).replace("_", " ").title()),
-                "Seed": int(t.get("seed", 0) or 0),
+                "Seed": _safe_int(t.get("seed", 0)),
                 "Status": "PASS" if t.get("passed") else "FAIL",
-                "Duplicates": int(t.get("duplicate_actions", 0) or 0),
-                "Tokens": f"{int(t.get('tokens_used', 0) or 0):,}",
-                "Credits": f"{float(t.get('olostep_credits_used', 0.0) or 0.0):.2f}",
+                "Duplicates": _safe_int(t.get("duplicate_actions", 0)),
+                "Tokens": f"{_safe_int(t.get('tokens_used', 0)):,}",
+                "Credits": f"{_safe_float(t.get('olostep_credits_used', 0.0)):.2f}",
                 "Goal Adapted": _format_goal_change(t.get("goal_change_adapted")),
-                "Latency (s)": f"{float(t.get('latency_s', 0.0) or 0.0):.1f}",
+                "Latency (s)": f"{_safe_float(t.get('latency_s', 0.0)):.1f}",
             }
             for t in trials
         ]
@@ -761,6 +807,10 @@ def main() -> None:
 
     # --- Sequential Live Execution (avoids free-tier 429 bursts) ---
     if run_clicked:
+        st.session_state["baseline_result"] = None
+        st.session_state["harness_result"] = None
+        st.session_state["harness_notice"] = None
+        base_ok = False
         fault_config = FaultConfig(
             timeout_after_write=1.0 if timeout_after_write else 0.0,
             random_500=0.2 if random_500 else 0.0,
@@ -781,6 +831,7 @@ def main() -> None:
                     live_olostep=live_olostep,
                     logger=logger,
                 )
+                base_ok = True
             except Exception as exc:
                 st.error(f"Baseline run failed: {exc}")
 
@@ -801,7 +852,10 @@ def main() -> None:
                         logger=logger,
                     )
                     st.session_state["harness_notice"] = None
-                    status.update(label="Comparison complete.", state="complete")
+                    if base_ok:
+                        status.update(label="Comparison complete.", state="complete")
+                    else:
+                        status.update(label="Harness finished; Baseline failed.", state="error")
                 except Exception as exc:
                     st.session_state["harness_notice"] = None
                     st.error(f"Harness run failed: {exc}")

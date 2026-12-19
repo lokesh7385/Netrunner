@@ -59,6 +59,8 @@ class Settings(BaseModel):
 
     def resolved_db_path(self) -> Path:
         """Return ``db_path`` resolved relative to the repository root if relative."""
+        if self.db_path.strip() == ":memory:":
+            return Path(":memory:")
         path = Path(self.db_path)
         return path if path.is_absolute() else PROJECT_ROOT / path
 
@@ -103,12 +105,14 @@ def load_settings(
     resolved_env = Path(env_path) if env_path is not None else DEFAULT_ENV_PATH
     if resolved_env.exists():
         load_dotenv(dotenv_path=resolved_env, override=False)
-    else:
+    elif env_path is None:
         load_dotenv(override=False)
 
-    resolved_config = (
-        Path(config_path) if config_path is not None else DEFAULT_CONFIG_PATH
-    )
+    if config_path is not None:
+        candidate = Path(config_path)
+        resolved_config = candidate if candidate.exists() or candidate.is_absolute() else PROJECT_ROOT / candidate
+    else:
+        resolved_config = DEFAULT_CONFIG_PATH
     if not resolved_config.exists():
         raise FileNotFoundError(f"Config file not found: {resolved_config}")
 

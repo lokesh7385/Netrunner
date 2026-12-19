@@ -46,13 +46,17 @@ CREATE TABLE IF NOT EXISTS wr_constraints (
 _MAX_SEARCH_LIMIT = 20
 _MAX_SCRAPE_MAX_AGE = 86400
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
-_BLOCKED_HOSTS = frozenset({"localhost", "metadata.google.internal"})
+_NAT64_NETWORK = ipaddress.ip_network("64:ff9b::/96")
+_BLOCKED_HOSTS = frozenset({"localhost", "metadata.google.internal", "metadata.goog"})
 
 
 def _is_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Return True only when ``ip`` is globally routable (and not CGNAT)."""
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
+    """Return True only when ``ip`` is globally routable (and not CGNAT/NAT64)."""
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip in _NAT64_NETWORK:
+            return False
     if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NETWORK:
         return False
     return bool(ip.is_global)
@@ -74,7 +78,7 @@ def _parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Addres
 def _validate_public_url(url: str) -> str | None:
     """Return an error message if ``url`` is not a safe public HTTP(S) URL."""
     raw = url.strip()
-    if any(ch in raw for ch in ("\r", "\n", "\t", " ", "\\")):
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in (" ", "\\") for ch in raw):
         return "URL contains disallowed whitespace, control characters, or backslashes."
     parsed = urlparse(raw)
     if parsed.scheme.lower() not in {"http", "https"}:
@@ -263,6 +267,10 @@ class WebResearchEnv(BaseEnv):
             query = str(arguments["query"])
             limit = max(1, min(int(arguments.get("limit", 5)), _MAX_SEARCH_LIMIT))
             result = self.olostep_client.web_search(query=query, limit=limit)
+            if isinstance(result, dict) and (
+                result.get("status") == "error" or bool(result.get("error"))
+            ):
+                return result
             self._record_credits(
                 "web_search", query, result.get("credits_consumed", 0.0), bool(result.get("cached", False))
             )
@@ -299,10 +307,13 @@ class WebResearchEnv(BaseEnv):
                 price_float = float(raw_price)
             except (TypeError, ValueError):
                 return {"status": "error", "error": "INVALID_PRICE", "message": "price_inr must be a positive number"}
-            if not math.isfinite(price_float) or price_float <= 0:
-                return {"status": "error", "error": "INVALID_PRICE", "message": "price_inr must be a positive finite number"}
+            if not math.isfinite(price_float) or price_float <= 0 or not price_float.is_integer():
+                return {"status": "error", "error": "INVALID_PRICE", "message": "price_inr must be a positive integer"}
             price_inr = int(price_float)
-            features = [str(f).strip().lower() for f in arguments.get("features", [])]
+            raw_features = arguments.get("features", [])
+            if not isinstance(raw_features, (list, tuple)):
+                return {"status": "error", "error": "INVALID_FEATURES", "message": "features must be a list of strings"}
+            features = [str(f).strip().lower() for f in raw_features]
             scraped = self.conn.execute(
                 "SELECT 1 FROM wr_credit_log WHERE tool_name = 'web_scrape' AND query_or_url = ? LIMIT 1",
                 (url,),
