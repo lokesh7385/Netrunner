@@ -1,29 +1,365 @@
-"""Harness-protected agent execution loop (Step 5 stub)."""
+"""Task-agnostic harness-protected agent execution loop."""
 
 from __future__ import annotations
 
+import json
+import re
+import sqlite3
+import time
+import uuid
 from typing import Any
 
 from core.config import Settings
+from core.db import init_db
+from core.ledger import Ledger
 from core.llm_client import LLMClient
+from core.middleware import STATUS_UNKNOWN_OUTCOME, ToolMiddleware
+from core.verifier import Verifier
 from envs.base import BaseEnv
+
+_SAFE_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+def _validate_run_id(run_id: str | None) -> str:
+    if run_id is None:
+        return f"harness-{uuid.uuid4().hex[:12]}"
+    if not _SAFE_RUN_ID_RE.match(run_id):
+        raise ValueError(
+            f"Invalid run_id {run_id!r}. Must match ^[A-Za-z0-9][A-Za-z0-9_-]{{0,63}}$."
+        )
+    return run_id
+
+
+def _log_action(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    step: int,
+    tool_name: str,
+    args: dict[str, Any],
+    idempotency_key: str | None,
+    result: dict[str, Any],
+    is_duplicate: bool,
+    credits_used: float,
+    latency_ms: float,
+) -> None:
+    error = result.get("error") if isinstance(result, dict) and result.get("status") == "error" else None
+    conn.execute(
+        """
+        INSERT INTO action_log
+            (run_id, mode, step, tool_name, args_json, idempotency_key,
+             result_json, error, is_duplicate, olostep_credits_used, latency_ms)
+        VALUES (?, 'harness', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            run_id,
+            int(step),
+            tool_name,
+            json.dumps(args, ensure_ascii=False),
+            idempotency_key,
+            json.dumps(result, ensure_ascii=False),
+            str(error) if error is not None else None,
+            int(is_duplicate),
+            float(credits_used),
+            float(latency_ms),
+        ),
+    )
+    conn.commit()
 
 
 class HarnessRunner:
-    """Task-agnostic LLM <-> harness <-> tool loop using locked experiment settings.
+    """Wrapped LLM <-> Ledger + Middleware + Verifier <-> Environment loop."""
 
-    TODO (Step 5):
-        - Pin initial task goal and constraints in ``Ledger``.
-        - Inject pinned ledger state and handle mid-run ``GoalChangeEvent`` updates.
-        - Route tool calls through ``ToolMiddleware`` (idempotency + reconciliation).
-        - Gate completion with ``Verifier.verify_before_done()`` and budget checks.
-        - Log full structured traces to SQLite and JSONL.
-    """
-
-    def __init__(self, settings: Settings, llm: LLMClient) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        llm: LLMClient,
+        conn: sqlite3.Connection | None = None,
+        max_tokens: int | None = None,
+    ) -> None:
         self.settings = settings
         self.llm = llm
+        self._external_conn = conn
+        self.max_tokens = max_tokens
+
+    def _build_system_prompt(self, ledger: Ledger) -> str:
+        return (
+            "You are a reliable task-execution agent operating inside a fault-tolerant harness.\n"
+            "Call tools carefully to satisfy the active goal and constraints.\n"
+            "If a mutating tool returns TIMEOUT_GATEWAY_504 or RECONCILE_REQUIRED, call a "
+            "read-only tool to verify actual state before retrying.\n"
+            "When you believe all requirements are satisfied, reply without calling tools.\n\n"
+            f"{ledger.render_pinned_context()}"
+        )
 
     def run(self, env: BaseEnv, run_id: str | None = None) -> dict[str, Any]:
-        """Execute one harness-wrapped episode against ``env``."""
-        raise NotImplementedError("TODO (Step 5): implement HarnessRunner.run().")
+        """Execute one harness-protected episode against ``env``."""
+        rid = _validate_run_id(run_id)
+        owns_conn = self._external_conn is None
+        conn = (
+            self._external_conn
+            if self._external_conn is not None
+            else init_db(self.settings.resolved_db_path())
+        )
+
+        try:
+            tools = env.get_tools()
+            tool_map = {spec.name: spec for spec in tools}
+            openai_tools = [spec.to_openai_tool() for spec in tools]
+
+            ledger = Ledger(conn, rid)
+            initial_goal = env.get_initial_goal()
+            ledger.set_initial_goal(initial_goal)
+
+            middleware = ToolMiddleware(
+                conn=conn,
+                run_id=rid,
+                retry_limit=self.settings.retry_limit,
+                allowed_tools=set(tool_map.keys()),
+            )
+            verifier = Verifier(
+                max_steps=self.settings.max_steps,
+                retry_limit=self.settings.retry_limit,
+                max_tokens=self.max_tokens,
+            )
+
+            messages: list[dict[str, Any]] = [
+                {"role": "system", "content": self._build_system_prompt(ledger)},
+                {
+                    "role": "user",
+                    "content": json.dumps(initial_goal, ensure_ascii=False),
+                },
+            ]
+
+            trace: list[dict[str, Any]] = []
+            tokens_used = 0
+            tool_call_count = 0
+            credits_used_total = 0.0
+            goal_change_seen = False
+            steps_taken = 0
+            final_report: dict[str, Any] = {
+                "passed": False,
+                "reasons": ["Max steps reached before verification passed."],
+                "duplicate_actions": 0,
+            }
+
+            for step in range(1, self.settings.max_steps + 1):
+                steps_taken = step
+                within_budget, budget_reason = verifier.check_budget(step, tokens_used)
+                if not within_budget:
+                    final_report["reasons"] = [budget_reason or "Budget exceeded."]
+                    break
+
+                # Check for mid-run goal/constraint update before calling the LLM.
+                goal_update = env.get_goal_update(step)
+                if goal_update is not None:
+                    goal_change_seen = True
+                    ledger.update_goal(goal_update)
+                    update_msg = goal_update.get("message") or json.dumps(
+                        goal_update, ensure_ascii=False
+                    )
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": f"[MID-RUN GOAL UPDATE v{ledger.goal_version}]: {update_msg}",
+                        }
+                    )
+                    trace.append(
+                        {
+                            "step": step,
+                            "event": "goal_update",
+                            "goal_version": ledger.goal_version,
+                            "message": update_msg,
+                        }
+                    )
+
+                # Always pin the latest ledger block at message[0].
+                messages[0] = {
+                    "role": "system",
+                    "content": self._build_system_prompt(ledger),
+                }
+
+                response = self.llm.chat_with_tools(
+                    messages=messages,
+                    tools=openai_tools,
+                    tool_choice="auto",
+                )
+                tokens_used += int(response.usage.total_tokens)
+
+                # Agent attempted to finish (no tool calls).
+                if not response.tool_calls:
+                    unresolved = [
+                        item["idempotency_key"]
+                        for item in middleware.get_unresolved_keys()
+                    ]
+                    passed, report = verifier.verify_before_done(
+                        lambda: env.verify_state(ledger.current_goal),
+                        unresolved_ambiguities=unresolved,
+                    )
+                    final_report = report
+                    trace.append(
+                        {
+                            "step": step,
+                            "event": "verify_before_done",
+                            "passed": passed,
+                            "reasons": list(report.get("reasons", [])),
+                            "content": response.content,
+                        }
+                    )
+                    if passed:
+                        break
+
+                    feedback = (
+                        "VERIFICATION FAILED — cannot finish yet. Fix these issues:\n"
+                        + "\n".join(f"- {r}" for r in report.get("reasons", []))
+                    )
+                    if response.content:
+                        messages.append(
+                            {"role": "assistant", "content": response.content}
+                        )
+                    messages.append({"role": "user", "content": feedback})
+                    continue
+
+                # Record assistant tool-call turn in message history.
+                messages.append(
+                    {
+                        "role": "assistant",
+                        "content": response.content or "",
+                        "tool_calls": [
+                            {
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {
+                                    "name": tc.name,
+                                    "arguments": tc.raw_arguments
+                                    or json.dumps(tc.arguments),
+                                },
+                            }
+                            for tc in response.tool_calls
+                        ],
+                    }
+                )
+
+                for tc in response.tool_calls:
+                    spec = tool_map.get(tc.name)
+                    is_mutating = bool(spec.is_mutating) if spec is not None else False
+                    idem_fields = spec.idempotency_fields if spec is not None else None
+
+                    t0 = time.perf_counter()
+                    result = middleware.execute(
+                        tool_name=tc.name,
+                        arguments=tc.arguments,
+                        call_fn=env.execute_tool,
+                        mutating=is_mutating,
+                        idempotency_fields=idem_fields,
+                    )
+                    latency_ms = (time.perf_counter() - t0) * 1000.0
+                    tool_call_count += 1
+
+                    credits = float(result.get("credits_consumed", 0.0) or 0.0)
+                    credits_used_total += credits
+                    skipped_dup = bool(result.get("skipped_duplicate", False))
+                    idem_key = result.get("idempotency_key")
+
+                    # Enforce retry budget on transient non-ambiguous failures.
+                    if (
+                        result.get("status") == "error"
+                        and result.get("outcome") != STATUS_UNKNOWN_OUTCOME
+                        and not result.get("blocked_blind_retry")
+                    ):
+                        ok, retry_reason = verifier.record_retry(tc.name)
+                        if not ok:
+                            result = dict(result)
+                            result["retry_budget_exhausted"] = True
+                            result["retry_reason"] = retry_reason
+
+                    # Update ledger based on outcome.
+                    if result.get("outcome") == STATUS_UNKNOWN_OUTCOME and idem_key:
+                        ledger.add_ambiguity(
+                            key=idem_key,
+                            tool_name=tc.name,
+                            arguments=tc.arguments,
+                            reason=str(result.get("error", "UNKNOWN_OUTCOME")),
+                        )
+                    elif is_mutating and result.get("status") != "error":
+                        ledger.record_completed_step(
+                            step=step,
+                            tool_name=tc.name,
+                            summary=json.dumps(tc.arguments, sort_keys=True),
+                            idempotency_key=idem_key,
+                        )
+                    elif not is_mutating and result.get("status") != "error":
+                        reconciled = middleware.reconcile_from_read(tc.name, result)
+                        for rec in reconciled:
+                            ledger.resolve_ambiguity(
+                                rec["idempotency_key"],
+                                resolution=f"confirmed_by:{rec['reconciled_by']}",
+                            )
+                            ledger.record_completed_step(
+                                step=step,
+                                tool_name=rec["tool_name"],
+                                summary=f"reconciled via {rec['reconciled_by']}",
+                                idempotency_key=rec["idempotency_key"],
+                            )
+
+                    _log_action(
+                        conn,
+                        run_id=rid,
+                        step=step,
+                        tool_name=tc.name,
+                        args=tc.arguments,
+                        idempotency_key=idem_key,
+                        result=result,
+                        is_duplicate=skipped_dup,
+                        credits_used=credits,
+                        latency_ms=latency_ms,
+                    )
+
+                    trace.append(
+                        {
+                            "step": step,
+                            "event": "tool_call",
+                            "tool_name": tc.name,
+                            "arguments": tc.arguments,
+                            "result": result,
+                            "skipped_duplicate": skipped_dup,
+                            "idempotency_key": idem_key,
+                            "latency_ms": round(latency_ms, 2),
+                        }
+                    )
+
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": json.dumps(result, ensure_ascii=False),
+                        }
+                    )
+
+            # Final ground-truth check if loop exited via budget/max_steps.
+            if not final_report.get("passed"):
+                final_report = env.verify_state(ledger.current_goal)
+
+            passed = bool(final_report.get("passed", False))
+            duplicate_actions = int(final_report.get("duplicate_actions", 0))
+            goal_change_adapted = (not goal_change_seen) or (
+                passed and ledger.goal_version >= 2
+            )
+
+            return {
+                "run_id": rid,
+                "mode": "harness",
+                "passed": passed,
+                "reasons": list(final_report.get("reasons", [])),
+                "duplicate_actions": duplicate_actions,
+                "tool_calls": tool_call_count,
+                "tokens_used": tokens_used,
+                "olostep_credits_used": credits_used_total,
+                "goal_change_adapted": goal_change_adapted,
+                "goal_version": ledger.goal_version,
+                "steps": steps_taken,
+                "trace": trace,
+            }
+        finally:
+            if owns_conn:
+                conn.close()
